@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -11,7 +12,7 @@ from pathlib import Path
 import anthropic
 
 from . import api
-from .config import Config
+from .config import Config, ConfigError
 from .extract import extract_text, rough_token_estimate, word_count
 from .ledger import Budget, Ledger, cost_of, worst_case_cost
 from .naming import parse_name, review_filename, review_prefix
@@ -129,8 +130,18 @@ def _rank(path: Path) -> tuple[int, float]:
     return (parse_name(path).version, path.stat().st_mtime)
 
 
+# The bot reads its own variable, not ANTHROPIC_API_KEY. A system-wide
+# ANTHROPIC_API_KEY would make Claude Code on the same PC bill the API
+# credits instead of the Claude plan.
+KEY_ENV = "BACKGROUND_ANTHROPIC_API_KEY"
+
+
 def make_client() -> anthropic.Anthropic:
-    return anthropic.Anthropic(max_retries=4)
+    key = os.environ.get(KEY_ENV, "").strip()
+    if not key:
+        raise ConfigError(f"{KEY_ENV} is not set. Set it with: setx {KEY_ENV} \"sk-ant-...\" "
+                          "then sign out of Windows and back in.")
+    return anthropic.Anthropic(api_key=key, max_retries=4)
 
 
 class Runner:
@@ -304,7 +315,7 @@ class Runner:
                 try:
                     tokens = api.count_input_tokens(self.client, params)
                 except anthropic.AuthenticationError:
-                    report.stopped_because = "the API key was refused (check ANTHROPIC_API_KEY)"
+                    report.stopped_because = "the API key was refused (check BACKGROUND_ANTHROPIC_API_KEY)"
                     break
                 except anthropic.APIError as e:
                     log.warning("Token count failed, using an estimate: %s", e)
@@ -341,7 +352,7 @@ class Runner:
                 result = api.review_direct(self.client, cfg, params)
             except (anthropic.AuthenticationError, anthropic.PermissionDeniedError):
                 self.state.set(item, PENDING, "waiting for a working API key")
-                report.stopped_because = "the API key was refused (check ANTHROPIC_API_KEY)"
+                report.stopped_because = "the API key was refused (check BACKGROUND_ANTHROPIC_API_KEY)"
                 break
             except anthropic.NotFoundError:
                 self.state.set(item, PENDING, f"model {cfg.model} was not found")

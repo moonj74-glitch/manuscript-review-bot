@@ -30,10 +30,10 @@ You need Python 3.11 or newer (`py --version`).
 3. Set the API key from the Claude Console (console.anthropic.com > API keys) as a user environment variable, then sign out of Windows and back in once so background tasks can see it:
 
    ```
-   setx ANTHROPIC_API_KEY "sk-ant-..."
+   setx BACKGROUND_ANTHROPIC_API_KEY "sk-ant-..."
    ```
 
-   (Instead of a key, `ant auth login` also works; the program picks that sign-in up by itself.)
+   Use this name, not ANTHROPIC_API_KEY. If ANTHROPIC_API_KEY is set for your whole account, Claude Code on this PC would bill your API credits instead of your Claude plan. If you set ANTHROPIC_API_KEY earlier, remove it with `reg delete HKCU\Environment /v ANTHROPIC_API_KEY /f`.
 
 4. Create the settings file and open it:
 

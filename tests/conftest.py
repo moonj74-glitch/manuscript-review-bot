@@ -125,6 +125,7 @@ def home(tmp_path, monkeypatch):
     h = tmp_path / "home"
     monkeypatch.setenv("MRB_HOME", str(h))
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("BACKGROUND_ANTHROPIC_API_KEY", raising=False)
     return h
 
 

@@ -7,6 +7,14 @@ param(
   [switch]$WakeToRun
 )
 
+$key = [Environment]::GetEnvironmentVariable("BACKGROUND_ANTHROPIC_API_KEY", "User")
+if (-not $key) {
+  Write-Warning "BACKGROUND_ANTHROPIC_API_KEY is not set. Run: setx BACKGROUND_ANTHROPIC_API_KEY `"sk-ant-...`" and sign out and back in. The nightly run will stop until it is set."
+}
+if ([Environment]::GetEnvironmentVariable("ANTHROPIC_API_KEY", "User")) {
+  Write-Warning "ANTHROPIC_API_KEY is set for your account. Claude Code may bill API credits instead of your plan. The bot does not need it."
+}
+
 $python = (& py -3 -c "import sys; print(sys.executable)").Trim()
 $pythonw = Join-Path (Split-Path $python) "pythonw.exe"
 if (-not (Test-Path $pythonw)) { throw "Could not find pythonw.exe next to $python" }
