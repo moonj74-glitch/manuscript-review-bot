@@ -1,0 +1,58 @@
+# Manuscript Review Bot settings.
+# Windows paths go in single quotes so the backslashes stay as they are.
+
+# Folders to look in. Subfolders are included when recursive = true.
+watch_folders = [
+  'C:\Users\jason\iCloudDrive\Books',
+  'C:\Users\jason\Dropbox\Moon Book',
+]
+
+# Leave empty to save each review next to its manuscript.
+output_dir = ''
+
+recursive = true
+
+# true: only full manuscripts, named like "TP Mv6 - The Third Presence.docx".
+# false: any .docx that is not a review, prompt, research or other type file.
+only_full_manuscripts = true
+
+# true: in each folder, review only the newest version of each book code.
+latest_version_only = true
+
+# Skip files changed in the last N minutes (still being edited or synced).
+min_age_minutes = 30
+
+# The Claude model and how hard it thinks (low, medium, high, xhigh, max).
+model = 'claude-opus-5-5'
+effort = 'high'
+max_output_tokens = 64000
+
+# If the model declines a request for a policy reason, let the API finish it
+# on its default fallback model instead of stopping.
+use_fallbacks = true
+
+# true: send the night's reviews as one Message Batch at half price. Results
+# come back within 24 hours (usually about an hour) and are picked up by the
+# next run.
+use_batch = false
+
+# Spending limits in US dollars. Before each review the bot holds the most
+# that review could cost; it never starts a review that could pass a cap.
+monthly_cap_usd = 150.0
+per_run_cap_usd = 25.0
+max_reviews_per_run = 10
+
+# Give up on a manuscript after this many failed tries.
+max_attempts = 3
+
+reviewer_name = 'Claude'
+
+# Optional: your own review instructions in place of the built-in ones.
+prompt_file = ''
+
+# Optional: extra instructions added to every review.
+extra_instructions = ''
+
+# Prices per million tokens [input, output]. Change only if Anthropic does.
+[prices]
+'claude-opus-5-5' = [4.00, 20.00]

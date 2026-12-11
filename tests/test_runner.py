@@ -1,0 +1,216 @@
+import json
+from pathlib import Path
+
+import anthropic
+import docx
+import httpx2
+
+from manuscript_review_bot import cli
+from manuscript_review_bot.runner import Runner, scan
+from manuscript_review_bot.state import FAILED, PENDING, RunLock, State
+
+from conftest import FakeClient, fake_message, make_manuscript
+
+
+def no_client():
+    raise AssertionError("a dry run must not create an API client")
+
+
+def runner_with(cfg, home, client):
+    return Runner(cfg, home, client_factory=lambda: client)
+
+
+def test_scan_picks_newest_full_manuscript_only(cfg, books):
+    make_manuscript(books / "Third Presence", "TP Mv5 - The Third Presence.docx")
+    newest = make_manuscript(books / "Third Presence", "TP Mv6 - The Third Presence.docx")
+    make_manuscript(books / "Third Presence", "TP C3v2 - Chapter Three.docx")
+    make_manuscript(books / "Third Presence", "TP Mv6 REV Claude - The Third Presence.docx")
+    make_manuscript(books / "Third Presence", "TP Mv7 PROMPT - Next Round.docx")
+    make_manuscript(books / "Awakened", "AW Mv11 - The Awakened Woman.docx", age_minutes=5)  # still syncing
+    (books / "Third Presence" / "~$ Mv6 - lock.docx").write_bytes(b"x")
+    assert scan(cfg) == [newest]
+
+
+def test_dry_run_spends_nothing_and_writes_nothing(cfg, home, books):
+    make_manuscript(books, "TP Mv6 - The Third Presence.docx")
+    report = Runner(cfg, home, client_factory=no_client).run(dry_run=True)
+    assert len(report.planned) == 1 and "TP Mv6 REV Claude - The Third Presence.docx" in report.planned[0]
+    assert report.written == [] and report.spent_usd == 0
+    assert not list(books.glob("*REV*"))
+    assert not (home / "usage.jsonl").exists()
+
+
+def test_direct_review_writes_docx_logs_cost_and_is_not_repeated(cfg, home, books):
+    ms = make_manuscript(books, "TP Mv6 - The Third Presence.docx")
+    client = FakeClient()
+    report = runner_with(cfg, home, client).run()
+    out = books / "TP Mv6 REV Claude - The Third Presence.docx"
+    assert out.exists(), report.lines()
+    d = docx.Document(str(out))
+    assert d.paragraphs[0].text == "TP Mv6 REV Claude - The Third Presence"
+
+    kinds = [c[0] for c in client.calls]
+    assert kinds == ["count_tokens", "beta_stream"]
+    sent = client.calls[1][1]
+    assert sent["model"] == "claude-opus-5-5"
+    assert sent["fallbacks"] == "default" and sent["betas"] == ["server-side-fallback-2026-07-01"]
+    assert sent["thinking"] == {"type": "adaptive"} and sent["output_config"] == {"effort": "high"}
+    assert "Chapter 1: Beginnings" in sent["messages"][0]["content"]
+    assert ms.name in sent["messages"][0]["content"]
+
+    entries = [json.loads(l) for l in (home / "usage.jsonl").read_text().splitlines()]
+    assert len(entries) == 1 and entries[0]["cost_usd"] == 0.8  # 100k in, 20k out at $4/$20
+    assert round(report.spent_usd, 2) == 0.8
+
+    again = FakeClient()
+    report2 = runner_with(cfg, home, again).run()
+    assert again.calls == [] and report2.written == []
+
+
+def test_fallbacks_can_be_turned_off(cfg, home, books):
+    make_manuscript(books, "TP Mv6 - The Third Presence.docx")
+    cfg.use_fallbacks = False
+    client = FakeClient()
+    runner_with(cfg, home, client).run()
+    assert [c[0] for c in client.calls] == ["count_tokens", "stream"]
+    assert "fallbacks" not in client.calls[1][1]
+
+
+def test_monthly_cap_stops_before_spending(cfg, home, books):
+    make_manuscript(books, "TP Mv6 - The Third Presence.docx")
+    cfg.monthly_cap_usd = 1.0  # one review could cost up to $0.40 + $1.28
+    client = FakeClient()
+    report = runner_with(cfg, home, client).run()
+    assert [c[0] for c in client.calls] == ["count_tokens"]
+    assert "monthly cap" in report.stopped_because
+
+
+def test_per_run_cap_and_review_limit(cfg, home, books):
+    for code in ("AA", "BB", "CC"):
+        make_manuscript(books / code, f"{code} Mv1 - Book {code}.docx")
+    cfg.per_run_cap_usd = 3.0  # each needs $1.68 of room and really costs $0.80, so two fit
+    client = FakeClient()
+    report = runner_with(cfg, home, client).run()
+    assert len(report.written) == 2
+    assert "per-run cap" in report.stopped_because
+    client2 = FakeClient()
+    report2 = runner_with(cfg, home, client2).run(limit=1)
+    assert len(report2.written) == 1
+
+
+def test_refusal_fails_without_a_file_and_is_not_retried(cfg, home, books):
+    make_manuscript(books, "TP Mv6 - The Third Presence.docx")
+    client = FakeClient([fake_message(text="", stop_reason="refusal", category="bio", output_tokens=10)])
+    report = runner_with(cfg, home, client).run()
+    assert report.failed and "bio" in report.failed[0]
+    assert not list(books.glob("*REV*"))
+    item = next(iter(State(home / "state.json").items.values()))
+    assert item.status == FAILED
+    client2 = FakeClient()
+    runner_with(cfg, home, client2).run()
+    assert client2.calls == []
+
+
+def test_cut_off_review_is_saved_with_a_note(cfg, home, books):
+    make_manuscript(books, "TP Mv6 - The Third Presence.docx")
+    client = FakeClient([fake_message(stop_reason="max_tokens")])
+    runner_with(cfg, home, client).run()
+    d = docx.Document(str(books / "TP Mv6 REV Claude - The Third Presence.docx"))
+    assert any("output length limit" in p.text for p in d.paragraphs)
+
+
+def test_api_trouble_leaves_item_queued_for_next_run(cfg, home, books):
+    make_manuscript(books, "TP Mv6 - The Third Presence.docx")
+    client = FakeClient()
+
+    def boom(**kw):
+        raise anthropic.APIConnectionError(request=httpx2.Request("POST", "https://api.anthropic.com"))
+    client.beta.messages.stream = boom
+    report = runner_with(cfg, home, client).run()
+    assert "busy or unreachable" in report.stopped_because
+    item = next(iter(State(home / "state.json").items.values()))
+    assert item.status == PENDING and item.attempts == 1
+    report2 = runner_with(cfg, home, FakeClient()).run()
+    assert len(report2.written) == 1
+
+
+def test_bad_key_stops_the_run(cfg, home, books):
+    make_manuscript(books, "TP Mv6 - The Third Presence.docx")
+    client = FakeClient()
+
+    def refused(**kw):
+        resp = httpx2.Response(401, request=httpx2.Request("POST", "https://api.anthropic.com"))
+        raise anthropic.AuthenticationError("bad key", response=resp, body=None)
+    client.messages.count_tokens = refused
+    report = runner_with(cfg, home, client).run()
+    assert "API key" in report.stopped_because
+
+
+def test_interrupted_review_resumes(home, tmp_path):
+    state = State(home / "state.json")
+    from manuscript_review_bot.state import Item
+    state.items["x"] = Item(path="x", sha256="abc", status="working")
+    state.save()
+    assert State(home / "state.json").items["x"].status == PENDING
+
+
+def test_force_writes_round_two_without_replacing(cfg, home, books):
+    ms = make_manuscript(books, "TP Mv6 - The Third Presence.docx")
+    runner_with(cfg, home, FakeClient()).run()
+    runner_with(cfg, home, FakeClient()).run(only_file=ms)
+    names = sorted(p.name for p in books.glob("*REV*"))
+    assert names == ["TP Mv6 REV Claude - Round 2.docx", "TP Mv6 REV Claude - The Third Presence.docx"]
+
+
+def test_lock_blocks_a_second_copy(cfg, home, books):
+    make_manuscript(books, "TP Mv6 - The Third Presence.docx")
+    lock = RunLock(home / "run.lock")
+    assert lock.acquire()
+    client = FakeClient()
+    report = runner_with(cfg, home, client).run()
+    assert "already running" in report.stopped_because and client.calls == []
+    lock.release()
+
+
+def test_batch_mode_submits_then_collects_at_half_price(cfg, home, books):
+    make_manuscript(books / "a", "AA Mv1 - Book A.docx")
+    make_manuscript(books / "b", "BB Mv2 - Book B.docx")
+    cfg.use_batch = True
+    client = FakeClient()
+    r1 = runner_with(cfg, home, client).run()
+    assert sorted(r1.batched) == ["AA Mv1 - Book A.docx", "BB Mv2 - Book B.docx"]
+    req = client.calls[-1][1]
+    assert len(req) == 2 and "fallbacks" not in req[0]["params"] and "stream" not in req[0]["params"]
+    state = State(home / "state.json")
+    assert len(state.batches) == 1 and state.reserved() > 0
+
+    r2 = runner_with(cfg, home, client).run()  # batch still running
+    assert r2.written == []
+
+    client.batch_store["msgbatch_1"]["ended"] = True
+    r3 = runner_with(cfg, home, client).run()
+    assert len(r3.written) == 2
+    assert round(r3.spent_usd, 2) == 0.8  # two reviews at half of $0.80
+    assert State(home / "state.json").batches == []
+
+
+def test_cli_init_and_dry_run(home, books, capsys):
+    assert cli.main(["init"]) == 0
+    cfg_path = home / "config.toml"
+    text = cfg_path.read_text()
+    assert "monthly_cap_usd" in text
+    make_manuscript(books, "TP Mv6 - The Third Presence.docx")
+    cfg_path.write_text(text.replace(
+        "watch_folders = [\n  'C:\\Users\\jason\\iCloudDrive\\Books',\n  'C:\\Users\\jason\\Dropbox\\Moon Book',\n]",
+        f"watch_folders = ['{books}']"))
+    assert cli.main(["run", "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "Would review (dry run)" in out and "TP Mv6 - The Third Presence.docx" in out
+    assert cli.main(["status"]) == 0
+    assert cli.main(["usage"]) == 0
+    assert (home / "run.log").exists()
+
+
+def test_missing_settings_file_gives_a_plain_message(home, capsys):
+    assert cli.main(["run"]) == 2
+    assert "manuscript_review_bot init" in capsys.readouterr().out

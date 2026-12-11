@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "manuscript-review-bot"
+version = "0.1.0"
+description = "Overnight full-manuscript reviews on the Claude API, with spending caps."
+requires-python = ">=3.11"
+dependencies = ["anthropic>=2.20", "python-docx>=1.1"]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[project.scripts]
+manuscript-review-bot = "manuscript_review_bot.cli:main"
+
+[tool.setuptools]
+packages = ["manuscript_review_bot", "manuscript_review_bot.prompts"]
+
+[tool.setuptools.package-data]
+manuscript_review_bot = ["config.example.toml"]
+"manuscript_review_bot.prompts" = ["*.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

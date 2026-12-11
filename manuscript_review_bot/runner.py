@@ -1,0 +1,383 @@
+"""One pass of the bot: collect finished batches, find manuscripts, review them."""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import anthropic
+
+from . import api
+from .config import Config
+from .extract import extract_text, rough_token_estimate, word_count
+from .ledger import Budget, Ledger, cost_of, worst_case_cost
+from .naming import parse_name, review_filename, review_prefix
+from .state import (BATCHED, DONE, FAILED, PENDING, SKIPPED, WORKING, Item,
+                    OpenBatch, RunLock, State)
+from .writer import build_review_docx
+
+log = logging.getLogger("mrb")
+
+CUT_OFF_NOTE = ("Note: this review reached the output length limit and stops early. "
+                "Raise max_output_tokens in config.toml and run it again with --force "
+                "to get the full review.")
+
+
+@dataclass
+class RunReport:
+    written: list[str] = field(default_factory=list)
+    failed: list[str] = field(default_factory=list)
+    skipped: list[str] = field(default_factory=list)
+    planned: list[str] = field(default_factory=list)
+    batched: list[str] = field(default_factory=list)
+    stopped_because: str = ""
+    spent_usd: float = 0.0
+
+    def lines(self) -> list[str]:
+        out = []
+        for label, items in (("Reviews written", self.written), ("Sent as a batch", self.batched),
+                             ("Would review (dry run)", self.planned), ("Failed", self.failed),
+                             ("Skipped", self.skipped)):
+            if items:
+                out.append(f"{label}:")
+                out += [f"  {i}" for i in items]
+        if self.stopped_because:
+            out.append(f"Stopped early: {self.stopped_because}")
+        out.append(f"Spent this run: ${self.spent_usd:.2f}")
+        return out
+
+
+def sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def output_folder(cfg: Config, manuscript: Path) -> Path:
+    return cfg.output_dir or manuscript.parent
+
+
+def existing_review(cfg: Config, manuscript: Path) -> Path | None:
+    folder = output_folder(cfg, manuscript)
+    if not folder.exists():
+        return None
+    prefix = review_prefix(manuscript, cfg.reviewer_name).lower()
+    for f in folder.glob("*.docx"):
+        if f.name.lower().startswith(prefix):
+            return f
+    return None
+
+
+def free_review_path(cfg: Config, manuscript: Path) -> Path:
+    """The review's file name. A rerun gets 'Round 2', 'Round 3' instead of
+    replacing the earlier review."""
+    folder = output_folder(cfg, manuscript)
+    name = review_filename(manuscript, cfg.reviewer_name)
+    path = folder / name
+    round_no = 2
+    while path.exists():
+        path = folder / f"{review_prefix(manuscript, cfg.reviewer_name)} - Round {round_no}.docx"
+        round_no += 1
+    return path
+
+
+def scan(cfg: Config, now: float | None = None) -> list[Path]:
+    """Manuscripts in the watch folders that are ready for review."""
+    now = now or time.time()
+    found: list[Path] = []
+    for folder in cfg.watch_folders:
+        if not folder.exists():
+            log.warning("Watch folder not found: %s", folder)
+            continue
+        pattern = "**/*.docx" if cfg.recursive else "*.docx"
+        for path in folder.glob(pattern):
+            name = path.name
+            if name.startswith("~$") or name.startswith(".") or ".partial." in name:
+                continue
+            parsed = parse_name(path)
+            if parsed.is_other_type:
+                continue
+            if cfg.only_full_manuscripts and not parsed.is_manuscript:
+                continue
+            try:
+                age_minutes = (now - path.stat().st_mtime) / 60
+            except OSError:
+                continue
+            if age_minutes < cfg.min_age_minutes:
+                log.info("Waiting, changed in the last %d minutes: %s", cfg.min_age_minutes, path)
+                continue
+            found.append(path)
+
+    if cfg.latest_version_only:
+        newest: dict[tuple[str, str], Path] = {}
+        for path in found:
+            key = (str(path.parent).lower(), parse_name(path).code.lower())
+            best = newest.get(key)
+            if best is None or _rank(path) > _rank(best):
+                newest[key] = path
+        found = list(newest.values())
+
+    return sorted(found, key=lambda p: p.stat().st_mtime, reverse=True)
+
+
+def _rank(path: Path) -> tuple[int, float]:
+    return (parse_name(path).version, path.stat().st_mtime)
+
+
+def make_client() -> anthropic.Anthropic:
+    return anthropic.Anthropic(max_retries=4)
+
+
+class Runner:
+    def __init__(self, cfg: Config, home: Path, client_factory=make_client):
+        self.cfg = cfg
+        self.home = home
+        self.state = State(home / "state.json")
+        self.ledger = Ledger(home / "usage.jsonl")
+        self.client_factory = client_factory
+        self._client = None
+
+    @property
+    def client(self):
+        if self._client is None:
+            self._client = self.client_factory()
+        return self._client
+
+    # ---------------------------------------------------------------- queue
+    def queue(self, candidates: list[Path], force: bool, report: RunReport) -> list[Item]:
+        pending: list[Item] = []
+        for path in candidates:
+            key = str(path)
+            digest = sha256(path)
+            item = self.state.items.get(key)
+            if item is None or item.sha256 != digest:
+                item = Item(path=key, sha256=digest)
+                self.state.items[key] = item
+            if item.status == BATCHED:
+                continue
+            if not force:
+                done_file = existing_review(self.cfg, path)
+                if done_file is not None:
+                    if item.status != SKIPPED:
+                        self.state.set(item, SKIPPED, f"review already exists: {done_file.name}")
+                        report.skipped.append(f"{path.name} (review already exists)")
+                    continue
+                if item.status == DONE:
+                    continue
+                if item.status == FAILED and item.attempts >= self.cfg.max_attempts:
+                    continue
+            item.status = PENDING
+            pending.append(item)
+        self.state.save()
+        return pending
+
+    # ------------------------------------------------------------- results
+    def _finish(self, item: Item, result: api.ReviewResult, batch: bool,
+                report: RunReport) -> float:
+        manuscript = Path(item.path)
+        mode = "batch" if batch else "direct"
+        outcome = result.stop_reason or "unknown"
+        entry = self.ledger.record(self.cfg, manuscript.name, result.model, result.usage,
+                                   mode=mode, outcome=outcome, batch=batch)
+        item.cost_usd += entry.cost_usd
+        item.attempts += 1
+
+        if result.stop_reason == "refusal":
+            reason = f"declined by the model ({result.refusal_category or 'no category given'})"
+            item.attempts = max(item.attempts, self.cfg.max_attempts)  # retrying would only decline again
+            self.state.set(item, FAILED, reason)
+            report.failed.append(f"{manuscript.name}: {reason}")
+            return entry.cost_usd
+        if not result.text.strip():
+            self.state.set(item, PENDING if item.attempts < self.cfg.max_attempts else FAILED,
+                           "the answer had no review text")
+            report.failed.append(f"{manuscript.name}: the answer had no review text")
+            return entry.cost_usd
+
+        note = CUT_OFF_NOTE if result.stop_reason == "max_tokens" else ""
+        out_path = free_review_path(self.cfg, manuscript)
+        if not out_path.parent.exists():
+            out_path = self.home / "reviews" / out_path.name
+        title = out_path.stem
+        build_review_docx(result.text, out_path, title=title, reviewer=self.cfg.reviewer_name,
+                          manuscript_name=manuscript.name, model=result.model, note=note)
+        item.review_path = str(out_path)
+        self.state.set(item, DONE, "cut off at the length limit" if note else "")
+        report.written.append(f"{out_path}  (${entry.cost_usd:.2f})")
+        log.info("Wrote %s for $%.2f", out_path, entry.cost_usd)
+        return entry.cost_usd
+
+    def collect_batches(self, report: RunReport) -> None:
+        still_open = []
+        for batch in self.state.batches:
+            try:
+                ended = api.batch_ended(self.client, batch.batch_id)
+            except anthropic.APIError as e:
+                log.warning("Could not check batch %s: %s", batch.batch_id, e)
+                still_open.append(batch)
+                continue
+            if not ended:
+                log.info("Batch %s is still running", batch.batch_id)
+                still_open.append(batch)
+                continue
+            for custom_id, result, problem in api.batch_results(self.client, batch.batch_id,
+                                                                self.cfg.model):
+                path = batch.custom_ids.get(custom_id)
+                item = self.state.items.get(path) if path else None
+                if item is None:
+                    continue
+                if result is None:
+                    item.attempts += 1
+                    status = PENDING if item.attempts < self.cfg.max_attempts else FAILED
+                    self.state.set(item, status, f"batch {problem}")
+                    report.failed.append(f"{Path(path).name}: batch {problem}")
+                    continue
+                report.spent_usd += self._finish(item, result, batch=True, report=report)
+            # Anything the batch never answered goes back in line.
+            for path in batch.custom_ids.values():
+                item = self.state.items.get(path)
+                if item is not None and item.status == BATCHED:
+                    self.state.set(item, PENDING, "no batch result came back")
+        self.state.batches = still_open
+        self.state.save()
+
+    # ----------------------------------------------------------------- run
+    def run(self, dry_run: bool = False, limit: int | None = None, force: bool = False,
+            only_file: Path | None = None) -> RunReport:
+        report = RunReport()
+        lock = RunLock(self.home / "run.lock")
+        if not dry_run and not lock.acquire():
+            report.stopped_because = "another copy of the bot is already running"
+            return report
+        try:
+            return self._run(report, dry_run, limit, force, only_file)
+        finally:
+            lock.release()
+
+    def _run(self, report, dry_run, limit, force, only_file) -> RunReport:
+        cfg = self.cfg
+        if not dry_run and self.state.batches:
+            self.collect_batches(report)
+
+        if only_file is not None:
+            if not only_file.exists():
+                report.stopped_because = f"file not found: {only_file}"
+                return report
+            candidates = [only_file]
+        else:
+            candidates = scan(cfg)
+        pending = self.queue(candidates, force=force or only_file is not None, report=report)
+
+        budget = Budget(cfg, self.ledger.spent(), self.state.reserved())
+        budget.run_used = report.spent_usd  # batch results collected above count toward this run
+        max_reviews = limit if limit is not None else cfg.max_reviews_per_run
+        batch_requests: list[tuple[str, dict]] = []
+        batch_items: list[tuple[Item, float]] = []
+        started = 0
+
+        for item in pending:
+            if started >= max_reviews:
+                report.stopped_because = report.stopped_because or (
+                    f"reached the limit of {max_reviews} reviews for one run")
+                break
+            manuscript = Path(item.path)
+            try:
+                text = extract_text(manuscript)
+            except Exception as e:  # damaged or locked file
+                self.state.set(item, FAILED, f"could not read the file: {e}")
+                report.failed.append(f"{manuscript.name}: could not read the file ({e})")
+                continue
+            if word_count(text) < 200:
+                self.state.set(item, FAILED, "the file has almost no text")
+                report.failed.append(f"{manuscript.name}: the file has almost no text")
+                continue
+
+            params = api.build_params(cfg, manuscript.name, text)
+            if dry_run:
+                tokens = rough_token_estimate(text)
+            else:
+                try:
+                    tokens = api.count_input_tokens(self.client, params)
+                except anthropic.AuthenticationError:
+                    report.stopped_because = "the API key was refused (check ANTHROPIC_API_KEY)"
+                    break
+                except anthropic.APIError as e:
+                    log.warning("Token count failed, using an estimate: %s", e)
+                    tokens = rough_token_estimate(text)
+            worst = worst_case_cost(cfg, tokens, batch=cfg.use_batch)
+            ok, why = budget.fits(worst)
+            if not ok:
+                report.stopped_because = why
+                log.info("Holding %s: %s", manuscript.name, why)
+                continue
+
+            if dry_run:
+                typical = cost_of(cfg, cfg.model, {"input_tokens": tokens, "output_tokens": 25000},
+                                  batch=cfg.use_batch)
+                report.planned.append(
+                    f"{manuscript.name} -> {review_filename(manuscript, cfg.reviewer_name)} "
+                    f"(about {tokens:,} tokens in; likely ${typical:.2f}, at most ${worst:.2f})")
+                budget.charge(worst)
+                started += 1
+                continue
+
+            if cfg.use_batch:
+                custom_id = "m" + hashlib.sha1(item.path.encode()).hexdigest()[:20]
+                batch_requests.append((custom_id, params))
+                batch_items.append((item, worst))
+                budget.charge(worst)
+                started += 1
+                continue
+
+            started += 1
+            self.state.set(item, WORKING)
+            log.info("Reviewing %s (%s input tokens, at most $%.2f)", manuscript.name, f"{tokens:,}", worst)
+            try:
+                result = api.review_direct(self.client, cfg, params)
+            except (anthropic.AuthenticationError, anthropic.PermissionDeniedError):
+                self.state.set(item, PENDING, "waiting for a working API key")
+                report.stopped_because = "the API key was refused (check ANTHROPIC_API_KEY)"
+                break
+            except anthropic.NotFoundError:
+                self.state.set(item, PENDING, f"model {cfg.model} was not found")
+                report.stopped_because = f"model {cfg.model} was not found; check 'model' in config.toml"
+                break
+            except anthropic.BadRequestError as e:
+                item.attempts += 1
+                self.state.set(item, FAILED, f"request refused: {e.message}")
+                report.failed.append(f"{manuscript.name}: request refused ({e.message})")
+                continue
+            except (anthropic.RateLimitError, anthropic.APIConnectionError,
+                    anthropic.InternalServerError, anthropic.APIStatusError) as e:
+                item.attempts += 1
+                status = PENDING if item.attempts < cfg.max_attempts else FAILED
+                self.state.set(item, status, f"API trouble, will retry next run: {e}")
+                report.failed.append(f"{manuscript.name}: API trouble ({type(e).__name__})")
+                report.stopped_because = "the API was busy or unreachable; the rest wait for the next run"
+                break
+            # Swap the worst-case hold for the real cost.
+            spent = self._finish(item, result, batch=False, report=report)
+            budget.charge(spent)
+            report.spent_usd += spent
+
+        if batch_requests:
+            try:
+                batch_id = api.submit_batch(self.client, batch_requests)
+            except anthropic.APIError as e:
+                report.stopped_because = f"could not send the batch: {e}"
+            else:
+                reserved = sum(w for _, w in batch_items)
+                self.state.batches.append(OpenBatch(
+                    batch_id=batch_id, reserved_usd=reserved,
+                    custom_ids={cid: item.path for (cid, _), (item, _) in zip(batch_requests, batch_items)},
+                    submitted=time.strftime("%Y-%m-%d %H:%M:%S")))
+                for item, _ in batch_items:
+                    self.state.set(item, BATCHED, f"in batch {batch_id}")
+                    report.batched.append(Path(item.path).name)
+                self.state.save()
+        return report
