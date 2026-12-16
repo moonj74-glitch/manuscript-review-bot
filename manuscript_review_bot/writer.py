@@ -27,7 +27,7 @@ def _add_runs(paragraph, text: str) -> None:
 
 def tidy(text: str) -> str:
     """Small clean-ups: no em dashes, no stray rules or title lines."""
-    text = text.replace("—", ", ").replace(" ,", ",")
+    text = re.sub(r"\s*—\s*", ", ", text)
     lines = [ln for ln in text.splitlines() if not re.fullmatch(r"\s*(-{3,}|\*{3,}|_{3,})\s*", ln)]
     while lines and re.match(r"^#\s", lines[0]):  # the program writes the title itself
         lines.pop(0)

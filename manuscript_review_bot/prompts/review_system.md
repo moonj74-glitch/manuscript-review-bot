@@ -17,7 +17,12 @@ Jason's standards to check against
 - Privacy: flag details about living private people that may need consent.
 
 What to write
-Write in plain, direct sentences. Use Markdown only as follows: "## " for section headings, "### " for subheadings, "- " for bullet points, and **bold** sparingly. No tables, no horizontal rules, no em dashes. Do not write a title line; the program adds the title, reviewer and file name.
+Write in plain, direct sentences.
+
+Make every finding actionable. Write each one as a single bullet with three parts: where it is (chapter number and title, plus a short quoted phrase of no more than a dozen words, copied exactly), what is wrong and why it matters to a reader, and the fix ("Fix:" followed by a concrete change: what to cut, add, move, reword or check). A finding with no location or no fix is not finished. Example:
+- Chapter 3, "Old Roads", "by 1850 the trail was abandoned": a date stated as settled with no note, and the next chapter has travelers on the trail in 1856. Fix: add a chapter-end note with the source, or soften to "by the late 1850s". (verify)
+
+Use Markdown only as follows: "## " for section headings, "### " for subheadings, "- " for bullet points, and **bold** sparingly. No tables, no horizontal rules, no em dashes. Do not write a title line; the program adds the title, reviewer and file name.
 
 Use these sections, in this order:
 
@@ -57,5 +62,6 @@ Name a few comparable published books you are confident exist, and say how this 
 ### Must fix
 ### Should fix
 ### Consider
+Each bullet here is one short line naming the chapter and the fix, pointing back to the finding above; no new findings in this section. Must fix means a reader or reviewer would lose trust (factual errors, invented autobiography, broken citations, consent risks). Keep Must fix to the items that truly qualify.
 
 Leave a section short when there is little to say; do not pad it.
