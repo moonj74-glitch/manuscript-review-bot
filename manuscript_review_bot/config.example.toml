@@ -47,6 +47,11 @@ max_attempts = 3
 
 reviewer_name = 'Claude'
 
+# Optional: JSON list of manuscript versions that already have reviews
+# ({"format": 1, "items": [{"code", "version", "sha256"}, ...]}). They are
+# skipped unless you run with --force. If the file can't be read, the bot stops.
+protected_versions_file = ''
+
 # Optional: your own review instructions in place of the built-in ones.
 prompt_file = ''
 

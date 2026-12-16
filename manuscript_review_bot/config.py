@@ -52,6 +52,7 @@ class Config:
     max_reviews_per_run: int = 10
     max_attempts: int = 3
     reviewer_name: str = "Claude"
+    protected_versions_file: Path | None = None
     prompt_file: Path | None = None
     extra_instructions: str = ""
     prices: dict[str, tuple[float, float]] = field(
@@ -108,6 +109,8 @@ def load_config(path: Path | None = None) -> Config:
             setattr(cfg, key, str(raw[key]))
     pf = raw.get("prompt_file", "")
     cfg.prompt_file = Path(pf).expanduser() if pf else None
+    protected = raw.get("protected_versions_file", "")
+    cfg.protected_versions_file = Path(protected).expanduser() if protected else None
     for model, pair in (raw.get("prices") or {}).items():
         cfg.prices[model] = (float(pair[0]), float(pair[1]))
 
