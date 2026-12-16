@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import shutil
 import sys
@@ -82,18 +83,36 @@ def cmd_status(args, home: Path) -> int:
     ledger = Ledger(home / "usage.jsonl")
     spent = ledger.spent()
     held = state.reserved()
-    print(f"Month {month_key()}: spent ${spent:.2f}, held for open batches ${held:.2f}, "
-          f"cap ${cfg.monthly_cap_usd:.2f}")
     counts: dict[str, int] = {}
     for item in state.items.values():
         counts[item.status] = counts.get(item.status, 0) + 1
+    ready = scan(cfg)
+    if args.json:
+        print(json.dumps({
+            "month": month_key(),
+            "spent_usd": round(spent, 6),
+            "reserved_usd": round(held, 6),
+            "monthly_cap_usd": cfg.monthly_cap_usd,
+            "queue": counts,
+            "items": [
+                {"status": item.status, "file": Path(item.path).name, "note": item.note}
+                for item in sorted(state.items.values(), key=lambda i: i.updated, reverse=True)[:20]
+            ],
+            "open_batches": [
+                {"batch_id": b.batch_id, "reviews": len(b.custom_ids), "submitted": b.submitted}
+                for b in state.batches
+            ],
+            "manuscripts_found": len(ready),
+        }, indent=2))
+        return 0
+    print(f"Month {month_key()}: spent ${spent:.2f}, held for open batches ${held:.2f}, "
+          f"cap ${cfg.monthly_cap_usd:.2f}")
     print("Queue: " + (", ".join(f"{k} {v}" for k, v in sorted(counts.items())) or "empty"))
     for item in sorted(state.items.values(), key=lambda i: i.updated, reverse=True)[:20]:
         note = f"  ({item.note})" if item.note else ""
         print(f"  {item.status:8} {Path(item.path).name}{note}")
     for b in state.batches:
         print(f"Open batch {b.batch_id}: {len(b.custom_ids)} reviews, sent {b.submitted}")
-    ready = scan(cfg)
     print(f"Manuscripts in the watch folders right now: {len(ready)}")
     return 0
 
@@ -101,6 +120,12 @@ def cmd_status(args, home: Path) -> int:
 def cmd_usage(args, home: Path) -> int:
     ledger = Ledger(home / "usage.jsonl")
     rows = ledger.by_month()
+    if args.json:
+        print(json.dumps({
+            "months": [{"month": m, "calls": c, "usd": round(d, 6)} for m, (c, d) in sorted(rows.items())],
+            "total_usd": round(sum(d for _, d in rows.values()), 6),
+        }, indent=2))
+        return 0
     if not rows:
         print("No paid calls logged yet.")
     for month, (count, dollars) in rows.items():
@@ -141,8 +166,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--every", type=int, default=60, help="minutes between checks (default 60)")
     s.set_defaults(func=cmd_watch)
 
-    sub.add_parser("status", help="queue, open batches and this month's spending").set_defaults(func=cmd_status)
-    sub.add_parser("usage", help="spending by month").set_defaults(func=cmd_usage)
+    st = sub.add_parser("status", help="queue, open batches and this month's spending")
+    st.add_argument("--json", action="store_true", help="print machine-readable JSON for scripts and AI agents")
+    st.set_defaults(func=cmd_status)
+    us = sub.add_parser("usage", help="spending by month")
+    us.add_argument("--json", action="store_true", help="print machine-readable JSON for scripts and AI agents")
+    us.set_defaults(func=cmd_usage)
     sub.add_parser("smoke", help="one tiny paid call to check the API key").set_defaults(func=cmd_smoke)
     return p
 
