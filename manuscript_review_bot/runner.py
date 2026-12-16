@@ -19,7 +19,7 @@ from .ledger import Budget, Ledger, cost_of, worst_case_cost
 from .naming import parse_name, review_filename, review_prefix
 from .state import (BATCHED, DONE, FAILED, PENDING, SKIPPED, WORKING, Item,
                     OpenBatch, RunLock, State)
-from .writer import build_review_docx
+from .writer import build_review_docx, tidy
 
 log = logging.getLogger("mrb")
 
@@ -37,6 +37,14 @@ class RunReport:
     batched: list[str] = field(default_factory=list)
     stopped_because: str = ""
     spent_usd: float = 0.0
+    reviews: list[dict] = field(default_factory=list)  # one entry per review written, for --json
+
+    def as_dict(self) -> dict:
+        return {
+            "reviews": self.reviews, "batched": self.batched, "planned": self.planned,
+            "failed": self.failed, "skipped": self.skipped,
+            "stopped_because": self.stopped_because, "spent_usd": round(self.spent_usd, 6),
+        }
 
     def lines(self) -> list[str]:
         out = []
@@ -245,6 +253,13 @@ class Runner:
         title = out_path.stem
         build_review_docx(result.text, out_path, title=title, reviewer=self.cfg.reviewer_name,
                           manuscript_name=manuscript.name, model=result.model, note=note)
+        # Plain-text copy for GPT/Vibe, kept in the bot's own folder so the reviews folder holds only Word files.
+        md_path = self.home / "review-text" / f"{out_path.stem}.md"
+        md_path.parent.mkdir(parents=True, exist_ok=True)
+        md_path.write_text(f"# {title}\n\n" + (f"**{note}**\n\n" if note else "") + tidy(result.text) + "\n",
+                           encoding="utf-8")
+        report.reviews.append({"manuscript": str(manuscript), "review": str(out_path), "markdown": str(md_path),
+                               "usd": round(entry.cost_usd, 6), "model": result.model, "cut_off": bool(note)})
         item.review_path = str(out_path)
         self.state.set(item, DONE, "cut off at the length limit" if note else "")
         report.written.append(f"{out_path}  (${entry.cost_usd:.2f})")

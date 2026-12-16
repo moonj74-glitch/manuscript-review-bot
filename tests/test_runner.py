@@ -259,3 +259,28 @@ def test_dry_run_preserves_existing_queue(cfg, home, books):
     before = existing.read_bytes()
     Runner(cfg, home, client_factory=no_client).run(dry_run=True)
     assert existing.read_bytes() == before
+def test_review_also_saved_as_markdown_and_listed_in_report(cfg, home, books):
+    make_manuscript(books, "TP Mv6 - The Third Presence.docx")
+    report = runner_with(cfg, home, FakeClient()).run()
+    (entry,) = report.reviews
+    md = Path(entry["markdown"])
+    assert md.parent == home / "review-text" and md.name == "TP Mv6 REV Claude - The Third Presence.md"
+    text = md.read_text(encoding="utf-8")
+    assert text.startswith("# TP Mv6 REV Claude - The Third Presence\n") and "—" not in text
+    assert entry["review"] == str(books / "TP Mv6 REV Claude - The Third Presence.docx")
+    assert entry["usd"] == 0.8 and entry["cut_off"] is False
+    assert not list(books.glob("*.md"))  # the reviews folder keeps only Word files
+    assert json.loads(json.dumps(report.as_dict()))["reviews"] == [entry]
+
+
+def test_cli_run_json_dry_run(home, books, capsys, monkeypatch):
+    monkeypatch.setattr("manuscript_review_bot.runner.make_client", no_client)
+    make_manuscript(books, "TP Mv6 - The Third Presence.docx")
+    assert cli.main(["init"]) == 0
+    cfg_path = home / "config.toml"
+    cfg_path.write_text(cfg_path.read_text().replace("watch_folders = [", f"watch_folders = ['{books}']\n_unused = [", 1))
+    capsys.readouterr()
+    assert cli.main(["run", "--dry-run", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["spent_usd"] == 0 and payload["reviews"] == []
+    assert len(payload["planned"]) == 1 and "TP Mv6 REV Claude - The Third Presence.docx" in payload["planned"][0]

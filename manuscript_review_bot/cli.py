@@ -49,10 +49,13 @@ def cmd_init(args, home: Path) -> int:
     return 0
 
 
-def _report(report) -> int:
+def _report(report, as_json: bool = False) -> int:
     for line in report.lines():
-        print(line)
+        if not as_json:
+            print(line)
         log.info(line)
+    if as_json:
+        print(json.dumps(report.as_dict(), indent=2, ensure_ascii=False))
     return 0
 
 
@@ -63,7 +66,7 @@ def cmd_run(args, home: Path) -> int:
     runner = Runner(cfg, home)
     report = runner.run(dry_run=args.dry_run, limit=args.limit, force=args.force,
                         only_file=Path(args.file) if args.file else None)
-    return _report(report)
+    return _report(report, args.json)
 
 
 def cmd_watch(args, home: Path) -> int:
@@ -138,6 +141,9 @@ def cmd_smoke(args, home: Path) -> int:
     result = api.smoke_test(make_client(), cfg)
     entry = Ledger(home / "usage.jsonl").record(cfg, "(smoke test)", result.model, result.usage,
                                                 mode="smoke", outcome=result.stop_reason)
+    if args.json:
+        print(json.dumps({"model": result.model, "answer": result.text.strip(), "usd": round(entry.cost_usd, 6)}))
+        return 0
     print(f"Model {result.model} answered: {result.text.strip()!r} (cost ${entry.cost_usd:.4f})")
     return 0
 
@@ -160,6 +166,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--force", action="store_true", help="review again even if a review exists")
     s.add_argument("--file", help="review this one manuscript now")
     s.add_argument("--batch", action="store_true", help="use the half-price Batches API this run")
+    s.add_argument("--json", action="store_true", help="print machine-readable JSON for scripts and AI agents")
     s.set_defaults(func=cmd_run)
 
     s = sub.add_parser("watch", help="keep running, checking the folders every so often")
@@ -172,7 +179,9 @@ def build_parser() -> argparse.ArgumentParser:
     us = sub.add_parser("usage", help="spending by month")
     us.add_argument("--json", action="store_true", help="print machine-readable JSON for scripts and AI agents")
     us.set_defaults(func=cmd_usage)
-    sub.add_parser("smoke", help="one tiny paid call to check the API key").set_defaults(func=cmd_smoke)
+    sm = sub.add_parser("smoke", help="one tiny paid call to check the API key")
+    sm.add_argument("--json", action="store_true", help="print machine-readable JSON for scripts and AI agents")
+    sm.set_defaults(func=cmd_smoke)
     return p
 
 

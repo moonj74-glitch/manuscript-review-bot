@@ -36,3 +36,32 @@ def test_review_docx_layout(tmp_path):
     bold = [r.text for p in d.paragraphs for r in p.runs if r.bold]
     assert "big" in bold
     assert not any(n.endswith(".partial.docx") for n in (p.name for p in tmp_path.iterdir()))
+
+
+def test_tidy_em_dash_spacing():
+    assert tidy("It works, mostly — with one fix—and another.") == "It works, mostly, with one fix, and another."
+
+
+def test_review_round_trips_from_markdown_to_word(tmp_path):
+    """Synthetic review: every heading, bullet and sentence in the Markdown reaches the Word file, in order."""
+    import re
+    md = tidy(REVIEW_TEXT + "\n## Prioritized fixes\n### Should fix\n- Chapter 2, \"a phrase\": too long. Fix: cut it.\n")
+    expected = []
+    for line in md.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        h = re.match(r"^(#+)\s+(.*)$", line)
+        if h:
+            expected.append((f"Heading {len(h.group(1))}", h.group(2)))
+        elif re.match(r"^[-*+]\s", line):
+            expected.append(("List Bullet", re.sub(r"\*", "", line[2:])))
+        elif re.match(r"^\d+[.)]\s", line):
+            expected.append(("List Number", re.sub(r"^\d+[.)]\s+", "", line)))
+        else:
+            expected.append(("Normal", re.sub(r"\*", "", line)))
+    out = tmp_path / "TP Mv1 REV Claude - Test.docx"
+    build_review_docx(REVIEW_TEXT + "\n## Prioritized fixes\n### Should fix\n- Chapter 2, \"a phrase\": too long. Fix: cut it.\n",
+                      out, title=out.stem, reviewer="Claude", manuscript_name="TP Mv1 - Test.docx", model="m")
+    body = [(p.style.name, p.text) for p in docx.Document(str(out)).paragraphs][3:]  # after title, reviewer, source
+    assert body == expected

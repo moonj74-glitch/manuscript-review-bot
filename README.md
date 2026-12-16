@@ -81,6 +81,8 @@ You need Python 3.11 or newer (`py --version`).
 | `usage` | Spending by month |
 | `smoke` | One tiny paid call to check the key |
 
+For scripts and AI agents (Vibe, GPT): add `--json` to `run`, `status`, `usage` or `smoke`. Standard output is then one JSON object; for `run` it lists each review written (manuscript, Word file, Markdown copy, cost, whether it was cut off), what was planned, failed or skipped, and the spend. The log stays on standard error. `watch` and `init` have no JSON mode.
+
 ## Settings (`config.toml`)
 
 | Setting | Default | Meaning |
@@ -101,7 +103,7 @@ You need Python 3.11 or newer (`py --version`).
 | `prompt_file` | built in | Your own review instructions |
 | `extra_instructions` | empty | Added to every review |
 
-The built-in review instructions are in `manuscript_review_bot/prompts/review_system.md`. They follow the section layout of the December 2026 Claude reviews (scope, short version, argument, structure, accuracy, sources, fairness, gaps, teaching comparisons, invented-autobiography check, voice, repetition, comparable books, prioritized fixes).
+The built-in review instructions are in `manuscript_review_bot/prompts/review_system.md`. Every finding is asked for as location (chapter and a short exact quote), problem, and "Fix:". They follow the section layout of the December 2026 Claude reviews (scope, short version, argument, structure, accuracy, sources, fairness, gaps, teaching comparisons, invented-autobiography check, voice, repetition, comparable books, prioritized fixes).
 
 ## Files it keeps
 
@@ -111,6 +113,7 @@ All in `%LOCALAPPDATA%\ManuscriptReviewBot\`:
 - `state.json`: the queue. If the PC shuts down mid-review, that book goes back in line next run.
 - `usage.jsonl`: every paid call with tokens and dollars
 - `run.log`: what each run did
+- `review-text\`: a Markdown copy of every review (same name as the Word file), for GPT or other tools. It is kept here, not in the reviews folder, so that folder holds only Word files.
 
 ## For developers
 
