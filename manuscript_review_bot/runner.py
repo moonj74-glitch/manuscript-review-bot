@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import time
@@ -57,6 +58,28 @@ def sha256(path: Path) -> str:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def protected_versions(cfg: Config) -> tuple[set[tuple[str, int]], set[str]]:
+    """Load the explicitly protected backlog; fail closed if it is unavailable."""
+    if cfg.protected_versions_file is None:
+        return set(), set()
+    try:
+        data = json.loads(cfg.protected_versions_file.read_text(encoding="utf-8"))
+        if data.get("format") != 1 or not isinstance(data.get("items"), list) or not data["items"]:
+            raise ValueError("expected a nonempty version 1 protection list")
+        versions, hashes = set(), set()
+        for entry in data["items"]:
+            code, version, digest = entry["code"], entry["version"], entry["sha256"]
+            if not isinstance(code, str) or not code.strip() or not isinstance(version, int) or version < 0:
+                raise ValueError("invalid manuscript version")
+            if not isinstance(digest, str) or len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest):
+                raise ValueError("invalid manuscript hash")
+            versions.add((code.casefold(), version))
+            hashes.add(digest)
+        return versions, hashes
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise ConfigError(f"Cannot read protected manuscript list {cfg.protected_versions_file}; stopped safely: {exc}") from exc
 
 
 def output_folder(cfg: Config, manuscript: Path) -> Path:
@@ -160,11 +183,16 @@ class Runner:
         return self._client
 
     # ---------------------------------------------------------------- queue
-    def queue(self, candidates: list[Path], force: bool, report: RunReport) -> list[Item]:
+    def queue(self, candidates: list[Path], force: bool, report: RunReport, override_protected: bool = False) -> list[Item]:
         pending: list[Item] = []
+        versions, hashes = protected_versions(self.cfg)
         for path in candidates:
             key = str(path)
             digest = sha256(path)
+            parsed = parse_name(path)
+            if not override_protected and ((parsed.code.casefold(), parsed.version) in versions or digest in hashes):
+                report.skipped.append(f"{path.name} (protected existing version)")
+                continue
             item = self.state.items.get(key)
             if item is None or item.sha256 != digest:
                 item = Item(path=key, sha256=digest)
@@ -265,13 +293,20 @@ class Runner:
         if not dry_run and not lock.acquire():
             report.stopped_because = "another copy of the bot is already running"
             return report
+        save = self.state.save
+        if dry_run:
+            self.state.save = lambda: None
         try:
             return self._run(report, dry_run, limit, force, only_file)
         finally:
+            self.state.save = save
+            if dry_run:
+                self.state = State(self.home / "state.json")
             lock.release()
 
     def _run(self, report, dry_run, limit, force, only_file) -> RunReport:
         cfg = self.cfg
+        protected_versions(cfg)  # Validate before making any API calls, including batch polling.
         if not dry_run and self.state.batches:
             self.collect_batches(report)
 
@@ -282,7 +317,8 @@ class Runner:
             candidates = [only_file]
         else:
             candidates = scan(cfg)
-        pending = self.queue(candidates, force=force or only_file is not None, report=report)
+        pending = self.queue(candidates, force=force or only_file is not None, report=report,
+                             override_protected=force)
 
         budget = Budget(cfg, self.ledger.spent(), self.state.reserved())
         budget.run_used = report.spent_usd  # batch results collected above count toward this run

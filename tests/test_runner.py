@@ -1,4 +1,5 @@
 import json
+import pytest
 from pathlib import Path
 
 import anthropic
@@ -214,3 +215,47 @@ def test_cli_init_and_dry_run(home, books, capsys):
 def test_missing_settings_file_gives_a_plain_message(home, capsys):
     assert cli.main(["run"]) == 2
     assert "manuscript_review_bot init" in capsys.readouterr().out
+
+
+def test_protected_version_and_identical_copy_are_skipped_but_new_version_is_allowed(cfg, home, books):
+    from manuscript_review_bot.runner import sha256
+    old = make_manuscript(books, "TP Mv6 - The Third Presence.docx")
+    copy = books / "ZZ Mv1 - Copy.docx"
+    copy.write_bytes(old.read_bytes())
+    new = make_manuscript(books, "TP Mv7 - The Third Presence.docx")
+    d = docx.Document(str(new))
+    d.add_paragraph("A new version with different material.")
+    d.save(str(new))
+    protection = home / "protected.json"
+    home.mkdir(parents=True, exist_ok=True)
+    protection.write_text(json.dumps({"format": 1, "items": [{"code": "TP", "version": 6, "sha256": sha256(old)}]}))
+    changed_old = docx.Document(str(old))
+    changed_old.add_paragraph("An edit to the same version must still remain protected.")
+    changed_old.save(str(old))
+    cfg.protected_versions_file = protection
+    cfg.latest_version_only = False
+    cfg.min_age_minutes = 0
+    report = Runner(cfg, home, client_factory=no_client).run(dry_run=True)
+    assert len(report.skipped) == 2
+    assert len(report.planned) == 1 and "TP Mv7" in report.planned[0]
+    assert not (home / "state.json").exists()
+    single = Runner(cfg, home, client_factory=no_client).run(dry_run=True, only_file=old)
+    assert not single.planned and len(single.skipped) == 1
+
+
+def test_missing_protection_file_stops_before_api(cfg, home, books):
+    from manuscript_review_bot.config import ConfigError
+    make_manuscript(books, "TP Mv6 - The Third Presence.docx")
+    cfg.protected_versions_file = home / "missing.json"
+    with pytest.raises(ConfigError, match="stopped safely"):
+        Runner(cfg, home, client_factory=no_client).run()
+
+
+def test_dry_run_preserves_existing_queue(cfg, home, books):
+    make_manuscript(books, "TP Mv6 - The Third Presence.docx")
+    existing = home / "state.json"
+    home.mkdir(parents=True, exist_ok=True)
+    existing.write_text('{"items": {}, "batches": []}', encoding="utf-8")
+    before = existing.read_bytes()
+    Runner(cfg, home, client_factory=no_client).run(dry_run=True)
+    assert existing.read_bytes() == before
