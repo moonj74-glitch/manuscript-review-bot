@@ -14,7 +14,7 @@ from pathlib import Path
 
 # Words that mark a file as something other than manuscript text.
 TYPE_WORDS = {"REV", "PROMPT", "RES", "CHANGES", "AUDIO", "PACKET"}
-MANUSCRIPT_UNIT = re.compile(r"^M(?:v(\d+))?$")
+MANUSCRIPT_UNIT = re.compile(r"^M(?:v(\d+))?$", re.IGNORECASE)  # matches "Mv6", "mv6", "MV6", "M"
 ANY_VERSION = re.compile(r"v(\d+)$", re.IGNORECASE)
 MAX_TITLE_WORDS = 6
 
