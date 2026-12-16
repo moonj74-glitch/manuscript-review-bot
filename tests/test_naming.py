@@ -26,3 +26,10 @@ def test_types_and_chapters_are_not_manuscripts():
 
 def test_no_underscores_in_output():
     assert "_" not in review_filename(Path("AW_Mv11 - Awakened_Woman.docx"))
+
+
+def test_lowercase_unit_still_counts_as_manuscript():
+    p = parse_name(Path("tp mv6 - The Third Presence.docx"))
+    assert p.is_manuscript and p.code == "tp" and p.version == 6
+    assert review_filename(Path("tp mv6 - The Third Presence.docx")) == \
+        "tp mv6 REV Claude - The Third Presence.docx"
