@@ -163,6 +163,43 @@ def test_force_writes_round_two_without_replacing(cfg, home, books):
     assert names == ["TP Mv6 REV Claude - Round 2.docx", "TP Mv6 REV Claude - The Third Presence.docx"]
 
 
+def test_distinct_folders_never_share_a_markdown_review(cfg, home, books):
+    make_manuscript(books / "one", "ZZ Mv1 - Fictional.docx")
+    make_manuscript(books / "two", "ZZ Mv1 - Fictional.docx")
+    client = FakeClient([fake_message(text="First fictitious review"),
+                         fake_message(text="Second fictitious review")])
+    report = runner_with(cfg, home, client).run()
+    assert len(report.reviews) == 2
+    markdown_paths = {Path(review["markdown"]) for review in report.reviews}
+    assert len(markdown_paths) == 2
+    contents = [path.read_text(encoding="utf-8") for path in markdown_paths]
+    assert sum("First fictitious review" in text for text in contents) == 1
+    assert sum("Second fictitious review" in text for text in contents) == 1
+    assert len({review["review"] for review in report.reviews}) == 2
+
+
+def test_review_name_race_preserves_the_other_file(cfg, home, books, monkeypatch):
+    from manuscript_review_bot import runner
+
+    make_manuscript(books, "ZZ Mv1 - Fictional.docx")
+    original = runner.build_review_docx
+    occupied = books / "ZZ Mv1 REV Claude - Fictional.docx"
+    sentinel = b"review created elsewhere"
+
+    def competing_writer(text, out_path, **kwargs):
+        if out_path == occupied:
+            occupied.write_bytes(sentinel)
+        return original(text, out_path, **kwargs)
+
+    monkeypatch.setattr(runner, "build_review_docx", competing_writer)
+    client = FakeClient()
+    report = runner_with(cfg, home, client).run()
+    assert occupied.read_bytes() == sentinel
+    assert len(report.reviews) == 1
+    assert Path(report.reviews[0]["review"]).name == "ZZ Mv1 REV Claude - Round 2.docx"
+    assert [call[0] for call in client.calls] == ["count_tokens", "beta_stream"]
+
+
 def test_lock_blocks_a_second_copy(cfg, home, books):
     make_manuscript(books, "TP Mv6 - The Third Presence.docx")
     lock = RunLock(home / "run.lock")

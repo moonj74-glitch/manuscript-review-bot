@@ -1,4 +1,5 @@
 import docx
+import pytest
 
 from manuscript_review_bot.extract import extract_text, word_count
 from manuscript_review_bot.writer import build_review_docx, tidy
@@ -36,6 +37,17 @@ def test_review_docx_layout(tmp_path):
     bold = [r.text for p in d.paragraphs for r in p.runs if r.bold]
     assert "big" in bold
     assert not any(n.endswith(".partial.docx") for n in (p.name for p in tmp_path.iterdir()))
+
+
+def test_review_writer_refuses_to_replace_an_existing_file(tmp_path):
+    out = tmp_path / "existing.docx"
+    original = b"existing review"
+    out.write_bytes(original)
+    with pytest.raises(FileExistsError):
+        build_review_docx(REVIEW_TEXT, out, title="Test", reviewer="Tester",
+                          manuscript_name="Fictional.docx", model="fake")
+    assert out.read_bytes() == original
+    assert list(tmp_path.iterdir()) == [out]
 
 
 def test_tidy_em_dash_spacing():

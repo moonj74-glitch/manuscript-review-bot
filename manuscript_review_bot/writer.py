@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import tempfile
 from datetime import date
 from pathlib import Path
 
@@ -32,6 +33,32 @@ def tidy(text: str) -> str:
     while lines and re.match(r"^#\s", lines[0]):  # the program writes the title itself
         lines.pop(0)
     return "\n".join(lines).strip()
+
+
+def _publish_new(out_path: Path, write) -> None:
+    """Publish a complete file without replacing a destination created by anyone else."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb", dir=out_path.parent, prefix=".review-",
+            suffix=f".partial{out_path.suffix}", delete=False,
+        ) as stream:
+            temporary = Path(stream.name)
+            write(stream)
+        if os.name == "nt":
+            # Windows rename fails if the destination already exists.
+            os.rename(temporary, out_path)
+        else:
+            # POSIX rename may replace a destination; a hard link cannot.
+            os.link(temporary, out_path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def write_review_markdown(text: str, out_path: Path) -> None:
+    _publish_new(out_path, lambda stream: stream.write(text.encode("utf-8")))
 
 
 def build_review_docx(review_text: str, out_path: Path, title: str, reviewer: str,
@@ -87,8 +114,5 @@ def build_review_docx(review_text: str, out_path: Path, title: str, reviewer: st
             paragraph_lines.append(stripped)
     flush()
 
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out_path.with_name(out_path.stem + ".partial.docx")
-    document.save(str(tmp))
-    os.replace(tmp, out_path)
+    _publish_new(out_path, document.save)
     return out_path

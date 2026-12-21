@@ -19,7 +19,7 @@ from .ledger import Budget, Ledger, cost_of, worst_case_cost
 from .naming import parse_name, review_filename, review_prefix
 from .state import (BATCHED, DONE, FAILED, PENDING, SKIPPED, WORKING, Item,
                     OpenBatch, RunLock, State)
-from .writer import build_review_docx, tidy
+from .writer import build_review_docx, tidy, write_review_markdown
 
 log = logging.getLogger("mrb")
 
@@ -105,14 +105,24 @@ def existing_review(cfg: Config, manuscript: Path) -> Path | None:
     return None
 
 
-def free_review_path(cfg: Config, manuscript: Path) -> Path:
+def free_review_path(cfg: Config, manuscript: Path, *, folder: Path | None = None,
+                     markdown_folder: Path | None = None) -> Path:
     """The review's file name. A rerun gets 'Round 2', 'Round 3' instead of
     replacing the earlier review."""
-    folder = output_folder(cfg, manuscript)
+    if folder is None:
+        folder = output_folder(cfg, manuscript)
     name = review_filename(manuscript, cfg.reviewer_name)
     path = folder / name
     round_no = 2
-    while path.exists():
+    def occupied(candidate: Path) -> bool:
+        if candidate.is_symlink() or candidate.exists():
+            return True
+        if markdown_folder is None:
+            return False
+        markdown = markdown_folder / f"{candidate.stem}.md"
+        return markdown.is_symlink() or markdown.exists()
+
+    while occupied(path):
         path = folder / f"{review_prefix(manuscript, cfg.reviewer_name)} - Round {round_no}.docx"
         round_no += 1
     return path
@@ -247,17 +257,39 @@ class Runner:
             return entry.cost_usd
 
         note = CUT_OFF_NOTE if result.stop_reason == "max_tokens" else ""
-        out_path = free_review_path(self.cfg, manuscript)
-        if not out_path.parent.exists():
-            out_path = self.home / "reviews" / out_path.name
-        title = out_path.stem
-        build_review_docx(result.text, out_path, title=title, reviewer=self.cfg.reviewer_name,
-                          manuscript_name=manuscript.name, model=result.model, note=note)
+        folder = output_folder(self.cfg, manuscript)
+        if not folder.exists():
+            folder = self.home / "reviews"
+        markdown_folder = self.home / "review-text"
+        while True:
+            out_path = free_review_path(self.cfg, manuscript, folder=folder,
+                                        markdown_folder=markdown_folder)
+            title = out_path.stem
+            try:
+                build_review_docx(result.text, out_path, title=title,
+                                  reviewer=self.cfg.reviewer_name,
+                                  manuscript_name=manuscript.name, model=result.model, note=note)
+            except FileExistsError:
+                # Another writer selected the same name. Keep its file and try the next round.
+                if not (out_path.is_symlink() or out_path.exists()):
+                    raise
+                continue
+            break
         # Plain-text copy for GPT/Vibe, kept in the bot's own folder so the reviews folder holds only Word files.
-        md_path = self.home / "review-text" / f"{out_path.stem}.md"
-        md_path.parent.mkdir(parents=True, exist_ok=True)
-        md_path.write_text(f"# {title}\n\n" + (f"**{note}**\n\n" if note else "") + tidy(result.text) + "\n",
-                           encoding="utf-8")
+        md_path = markdown_folder / f"{title}.md"
+        markdown_text = f"# {title}\n\n" + (f"**{note}**\n\n" if note else "") + tidy(result.text) + "\n"
+        copy_no = 2
+        while True:
+            try:
+                write_review_markdown(markdown_text, md_path)
+            except FileExistsError:
+                # Preserve the existing copy even if it appeared after the Word file was saved.
+                if not (md_path.is_symlink() or md_path.exists()):
+                    raise
+                md_path = markdown_folder / f"{title} - Copy {copy_no}.md"
+                copy_no += 1
+                continue
+            break
         report.reviews.append({"manuscript": str(manuscript), "review": str(out_path), "markdown": str(md_path),
                                "usd": round(entry.cost_usd, 6), "model": result.model, "cut_off": bool(note)})
         item.review_path = str(out_path)
