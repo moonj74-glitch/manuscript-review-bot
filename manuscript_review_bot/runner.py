@@ -8,6 +8,7 @@ import logging
 import os
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 import anthropic
@@ -287,6 +288,27 @@ class Runner:
         except OSError as e:
             log.warning("Could not remove the settled receipt %s: %s", receipt, e)
 
+    def _record_paid(self, name: str, data: dict) -> float:
+        """Write the ledger line for a paid answer and note it in the receipt data."""
+        batch = bool(data.get("batch"))
+        entry = self.ledger.record(self.cfg, name, data.get("model", ""), data.get("usage", {}),
+                                   mode="batch" if batch else "direct",
+                                   outcome=data.get("stop_reason") or "unknown", batch=batch)
+        data.update(paid_at=entry.when, cost_usd=entry.cost_usd, ledger_recorded=True)
+        return entry.cost_usd
+
+    def _already_logged(self, name: str, data: dict) -> bool:
+        """True when the ledger already has this answer's line (the receipt update was what failed)."""
+        usage = data.get("usage", {}) or {}
+        since = data.get("answered_at") or ""
+        for row in self.ledger.entries():
+            if (row.get("manuscript") == name and row.get("model") == data.get("model", "")
+                    and str(row.get("when", "")) >= since
+                    and int(row.get("input_tokens", -1)) == int(usage.get("input_tokens", 0))
+                    and int(row.get("output_tokens", -1)) == int(usage.get("output_tokens", 0))):
+                return True
+        return False
+
     def _recover(self, item: Item, report: RunReport) -> None:
         """Deliver a review that an earlier run paid for but could not finish recording."""
         receipt, data = self._receipt_for(item)
@@ -305,21 +327,36 @@ class Runner:
         (0 when delivering a review an earlier run already paid for)."""
         manuscript = Path(item.path)
         if kept is None:
-            mode = "batch" if batch else "direct"
-            outcome = result.stop_reason or "unknown"
-            entry = self.ledger.record(self.cfg, manuscript.name, result.model, result.usage,
-                                       mode=mode, outcome=outcome, batch=batch)
-            cost, charged_now = entry.cost_usd, entry.cost_usd
-            receipt_data = {"path": item.path, "sha256": item.sha256, "paid_at": entry.when,
-                            "cost_usd": cost, "batch": batch, "model": result.model,
+            # The receipt is written first, before the ledger line, so a crash between the two
+            # still leaves a record that this answer was paid for. A restart then delivers it
+            # and writes the missing ledger line instead of paying again.
+            receipt_data = {"path": item.path, "sha256": item.sha256,
+                            "answered_at": datetime.now().isoformat(timespec="seconds"),
+                            "paid_at": None, "cost_usd": None, "ledger_recorded": False,
+                            "batch": batch, "model": result.model,
                             "stop_reason": result.stop_reason, "refusal_category": result.refusal_category,
                             "usage": result.usage, "text": result.text, "outputs": {}}
             receipt: Path | None = self._receipt_path(item)
             if not self._write_receipt(receipt, receipt_data):
                 receipt = None
+            cost = self._record_paid(manuscript.name, receipt_data)
+            charged_now = cost
+            if receipt is not None:
+                self._write_receipt(receipt, receipt_data)
         else:
             receipt, receipt_data = kept
-            cost, charged_now = float(receipt_data.get("cost_usd", 0.0)), 0.0
+            if not receipt_data.get("ledger_recorded", True):
+                # An earlier run stopped between keeping the answer and logging what it cost.
+                # Log it now (once), so the month's spend stays true; nothing is sent again.
+                if not self._already_logged(manuscript.name, receipt_data):
+                    self._record_paid(manuscript.name, receipt_data)
+                else:
+                    receipt_data["ledger_recorded"] = True
+                    receipt_data["cost_usd"] = round(cost_of(
+                        self.cfg, receipt_data.get("model", ""), receipt_data.get("usage", {}),
+                        batch=bool(receipt_data.get("batch"))), 6)
+                self._write_receipt(receipt, receipt_data)
+            cost, charged_now = float(receipt_data.get("cost_usd") or 0.0), 0.0
         outputs = receipt_data.setdefault("outputs", {})
         item.cost_usd += cost
         item.attempts += 1

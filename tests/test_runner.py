@@ -510,3 +510,67 @@ def test_a_finished_review_leaves_no_receipt_and_a_forced_rerun_still_pays(cfg, 
     runner_with(cfg, home, rerun).run(force=True)
     assert len(_paid(rerun)) == 1
     assert (books / "ZZ Mv1 REV Claude - Round 2.docx").exists()
+
+
+def test_a_crash_between_receipt_and_ledger_line_neither_pays_again_nor_loses_the_cost(cfg, home, books, monkeypatch):
+    from manuscript_review_bot.ledger import Ledger
+
+    make_manuscript(books, "ZZ Mv1 - Fictional.docx")
+
+    def crash(*args, **kwargs):
+        raise KeyboardInterrupt("power cut right after the answer was kept")
+
+    monkeypatch.setattr(Ledger, "record", crash)
+    first = FakeClient([fake_message(text="Invented review one")])
+    with pytest.raises(KeyboardInterrupt):
+        runner_with(cfg, home, first).run()
+    assert len(_paid(first)) == 1
+    assert not (home / "usage.jsonl").exists(), "the crash came before the ledger line"
+    kept = json.loads(next((home / "paid").glob("*.json")).read_text())
+    assert kept["ledger_recorded"] is False and kept["text"] == "Invented review one"
+
+    monkeypatch.undo()
+    again = FakeClient([fake_message(text="Invented review two")])
+    report = runner_with(cfg, home, again).run()
+    assert _paid(again) == [], "the kept answer is delivered, not paid for again"
+    assert report.recovered == ["ZZ Mv1 - Fictional.docx"]
+    lines = (home / "usage.jsonl").read_text().splitlines()
+    assert len(lines) == 1, "the missing ledger line is written once on recovery"
+    assert json.loads(lines[0])["manuscript"] == "ZZ Mv1 - Fictional.docx"
+    review = books / "ZZ Mv1 REV Claude - Fictional.docx"
+    assert "Invented review one" in "\n".join(p.text for p in docx.Document(str(review)).paragraphs)
+    assert not list((home / "paid").glob("*.json"))
+
+
+def test_a_ledger_line_already_written_is_not_written_twice_on_recovery(cfg, home, books, monkeypatch):
+    # The ledger line was written but the receipt could not be updated afterwards.
+    make_manuscript(books, "ZZ Mv1 - Fictional.docx")
+    _final_state_save_fails(monkeypatch)
+    with pytest.raises(OSError):
+        runner_with(cfg, home, FakeClient([fake_message(text="Invented review one")])).run()
+    monkeypatch.undo()
+    receipt = next((home / "paid").glob("*.json"))
+    data = json.loads(receipt.read_text())
+    data["ledger_recorded"] = False
+    receipt.write_text(json.dumps(data))
+    again = FakeClient()
+    runner_with(cfg, home, again).run()
+    assert _paid(again) == []
+    assert len((home / "usage.jsonl").read_text().splitlines()) == 1
+
+
+def test_a_receipt_from_before_this_change_is_read_as_already_logged(cfg, home, books, monkeypatch):
+    make_manuscript(books, "ZZ Mv1 - Fictional.docx")
+    _final_state_save_fails(monkeypatch)
+    with pytest.raises(OSError):
+        runner_with(cfg, home, FakeClient([fake_message(text="Invented review one")])).run()
+    monkeypatch.undo()
+    receipt = next((home / "paid").glob("*.json"))
+    data = json.loads(receipt.read_text())
+    for key in ("ledger_recorded", "answered_at"):
+        data.pop(key, None)
+    receipt.write_text(json.dumps(data))
+    again = FakeClient()
+    runner_with(cfg, home, again).run()
+    assert _paid(again) == []
+    assert len((home / "usage.jsonl").read_text().splitlines()) == 1

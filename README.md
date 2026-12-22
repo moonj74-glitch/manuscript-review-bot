@@ -114,7 +114,7 @@ All in `%LOCALAPPDATA%\ManuscriptReviewBot\`:
 - `usage.jsonl`: every paid call with tokens and dollars
 - `run.log`: what each run did
 - `review-text\`: a Markdown copy of every review (same name as the Word file), for GPT or other tools. It is kept here, not in the reviews folder, so that folder holds only Word files.
-- `paid\`: a receipt for each review that has been paid for but not yet fully recorded. If the Word file, the text copy or the queue file can't be saved (a locked file, a full disk), the next run delivers the review from its receipt instead of paying again. A receipt belongs to one file at one path with its exact content; it is removed once the review is delivered and recorded.
+- `paid\`: a receipt for each review that has been paid for but not yet fully recorded. If the Word file, the text copy or the queue file can't be saved (a locked file, a full disk), the next run delivers the review from its receipt instead of paying again. A receipt belongs to one file at one path with its exact content; it is removed once the review is delivered and recorded. The receipt is written before the usage log line, so even if the program stops between the two, the next run delivers the kept review without paying again and writes the missing usage line once.
 
 ## For developers
 
