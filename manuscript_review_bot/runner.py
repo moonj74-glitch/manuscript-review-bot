@@ -261,6 +261,7 @@ class Runner:
         if not folder.exists():
             folder = self.home / "reviews"
         markdown_folder = self.home / "review-text"
+        word_error: OSError | None = None
         while True:
             out_path = free_review_path(self.cfg, manuscript, folder=folder,
                                         markdown_folder=markdown_folder)
@@ -274,9 +275,14 @@ class Runner:
                 if not (out_path.is_symlink() or out_path.exists()):
                     raise
                 continue
+            except OSError as e:
+                # The review is already paid for: a locked folder or a full disk must not lose it
+                # or stop the run. The plain-text copy below keeps it, and the item is not sent again.
+                word_error = e
+                log.error("Could not save %s: %s", out_path, e)
             break
         # Plain-text copy for GPT/Vibe, kept in the bot's own folder so the reviews folder holds only Word files.
-        md_path = markdown_folder / f"{title}.md"
+        md_path: Path | None = markdown_folder / f"{title}.md"
         markdown_text = f"# {title}\n\n" + (f"**{note}**\n\n" if note else "") + tidy(result.text) + "\n"
         copy_no = 2
         while True:
@@ -289,8 +295,24 @@ class Runner:
                 md_path = markdown_folder / f"{title} - Copy {copy_no}.md"
                 copy_no += 1
                 continue
+            except OSError as e:
+                log.error("Could not save the plain-text copy %s: %s", md_path, e)
+                md_path = None
             break
-        report.reviews.append({"manuscript": str(manuscript), "review": str(out_path), "markdown": str(md_path),
+        if word_error is not None:
+            if md_path is not None:
+                why = (f"paid for, but the Word file could not be saved ({word_error}); "
+                       f"the review text is kept in {md_path}")
+                item.review_path = str(md_path)
+                self.state.set(item, DONE, why)
+            else:
+                why = f"paid for, but neither the Word file nor the text copy could be saved ({word_error})"
+                item.attempts = max(item.attempts, self.cfg.max_attempts)  # never paid for again unasked
+                self.state.set(item, FAILED, why)
+            report.failed.append(f"{manuscript.name}: {why}")
+            return entry.cost_usd
+        report.reviews.append({"manuscript": str(manuscript), "review": str(out_path),
+                               "markdown": str(md_path) if md_path else "",
                                "usd": round(entry.cost_usd, 6), "model": result.model, "cut_off": bool(note)})
         item.review_path = str(out_path)
         self.state.set(item, DONE, "cut off at the length limit" if note else "")

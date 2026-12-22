@@ -321,3 +321,67 @@ def test_cli_run_json_dry_run(home, books, capsys, monkeypatch):
     payload = json.loads(capsys.readouterr().out)
     assert payload["spent_usd"] == 0 and payload["reviews"] == []
     assert len(payload["planned"]) == 1 and "TP Mv6 REV Claude - The Third Presence.docx" in payload["planned"][0]
+
+
+def test_a_paid_review_is_kept_when_the_word_file_cannot_be_saved(cfg, home, books, monkeypatch):
+    # Claude Duet, 2026-12-21: a locked folder or full disk after paying lost the review, stopped
+    # the run, and the next run paid again.
+    from manuscript_review_bot import runner
+
+    make_manuscript(books, "ZZ Mv1 - Fictional.docx")
+    make_manuscript(books, "YY Mv1 - Invented.docx")
+
+    def locked(text, out_path, **kwargs):
+        if out_path.name.startswith("ZZ"):
+            raise PermissionError(13, "The file is being used by another process")
+        return original(text, out_path, **kwargs)
+
+    original = runner.build_review_docx
+    monkeypatch.setattr(runner, "build_review_docx", locked)
+    client = FakeClient([fake_message(text="Invented review one"), fake_message(text="Invented review two")])
+    report = runner_with(cfg, home, client).run()
+
+    kept = home / "review-text" / "ZZ Mv1 REV Claude - Fictional.md"
+    assert kept.exists() and "Invented review" in kept.read_text(encoding="utf-8")
+    assert any("ZZ Mv1" in f and "kept in" in f for f in report.failed)
+    assert (books / "YY Mv1 REV Claude - Invented.docx").exists(), "the rest of the run went on"
+    assert len((home / "usage.jsonl").read_text().splitlines()) == 2
+
+    monkeypatch.undo()
+    again = FakeClient()
+    runner_with(cfg, home, again).run()
+    assert again.calls == [], "a review already paid for is not paid for again"
+
+
+def test_nothing_saved_anywhere_still_is_not_paid_for_again_unasked(cfg, home, books, monkeypatch):
+    from manuscript_review_bot import runner
+
+    make_manuscript(books, "ZZ Mv1 - Fictional.docx")
+
+    def full_disk(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(runner, "build_review_docx", full_disk)
+    monkeypatch.setattr(runner, "write_review_markdown", full_disk)
+    report = runner_with(cfg, home, FakeClient()).run()
+    assert any("neither the Word file nor the text copy" in f for f in report.failed)
+    assert State(home / "state.json").items[str(books / "ZZ Mv1 - Fictional.docx")].status == FAILED
+
+    monkeypatch.undo()
+    again = FakeClient()
+    runner_with(cfg, home, again).run()
+    assert again.calls == []
+
+
+def test_a_text_copy_that_cannot_be_saved_does_not_undo_a_saved_review(cfg, home, books, monkeypatch):
+    from manuscript_review_bot import runner
+
+    make_manuscript(books, "ZZ Mv1 - Fictional.docx")
+
+    def full_disk(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(runner, "write_review_markdown", full_disk)
+    report = runner_with(cfg, home, FakeClient()).run()
+    assert (books / "ZZ Mv1 REV Claude - Fictional.docx").exists()
+    assert len(report.reviews) == 1 and report.reviews[0]["markdown"] == ""
