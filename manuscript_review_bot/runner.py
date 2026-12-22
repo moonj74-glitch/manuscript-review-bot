@@ -38,17 +38,20 @@ class RunReport:
     stopped_because: str = ""
     spent_usd: float = 0.0
     reviews: list[dict] = field(default_factory=list)  # one entry per review written, for --json
+    recovered: list[str] = field(default_factory=list)  # paid earlier, delivered now without a new charge
 
     def as_dict(self) -> dict:
         return {
             "reviews": self.reviews, "batched": self.batched, "planned": self.planned,
-            "failed": self.failed, "skipped": self.skipped,
+            "failed": self.failed, "skipped": self.skipped, "recovered": self.recovered,
             "stopped_because": self.stopped_because, "spent_usd": round(self.spent_usd, 6),
         }
 
     def lines(self) -> list[str]:
         out = []
-        for label, items in (("Reviews written", self.written), ("Sent as a batch", self.batched),
+        for label, items in (("Reviews written", self.written),
+                             ("Already paid for, delivered now (no new charge)", self.recovered),
+                             ("Sent as a batch", self.batched),
                              ("Would review (dry run)", self.planned), ("Failed", self.failed),
                              ("Skipped", self.skipped)):
             if items:
@@ -217,6 +220,11 @@ class Runner:
                 self.state.items[key] = item
             if item.status == BATCHED:
                 continue
+            if item.status != DONE and self._receipt_for(item) is not None:
+                # Paid for by an earlier run that could not finish recording it: deliver, don't resend.
+                item.status = PENDING
+                pending.append(item)
+                continue
             if not force:
                 done_file = existing_review(self.cfg, path)
                 if done_file is not None:
@@ -234,27 +242,109 @@ class Runner:
         return pending
 
     # ------------------------------------------------------------- results
+    # ------------------------------------------------------- paid receipts
+    # A review that has been paid for is written to the bot's own "paid" folder right after the
+    # ledger line, before anything else can fail. Until the review is delivered and the queue
+    # file says so, that receipt is how a restart knows not to pay again: the next run delivers
+    # the kept text instead of sending the manuscript. A receipt belongs to one file and one
+    # version (its path and its exact content), never to a title.
+    def _receipt_path(self, item: Item) -> Path:
+        tag = hashlib.sha1(item.path.encode()).hexdigest()[:12]
+        return self.home / "paid" / f"{item.sha256}-{tag}.json"
+
+    def _write_receipt(self, path: Path, data: dict) -> bool:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            os.replace(tmp, path)
+            return True
+        except OSError as e:
+            log.error("Could not save the paid-review receipt %s: %s", path, e)
+            return False
+
+    def _receipt_for(self, item: Item) -> tuple[Path, dict] | None:
+        path = self._receipt_path(item)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError) as e:
+            log.error("Could not read the paid-review receipt %s: %s", path, e)
+            return None
+        if data.get("path") != item.path or data.get("sha256") != item.sha256:
+            return None
+        return path, data
+
+    def _settle(self, receipt: Path | None) -> None:
+        """The queue file now records the outcome, so the receipt is no longer needed."""
+        if receipt is None:
+            return
+        try:
+            receipt.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            log.warning("Could not remove the settled receipt %s: %s", receipt, e)
+
+    def _recover(self, item: Item, report: RunReport) -> None:
+        """Deliver a review that an earlier run paid for but could not finish recording."""
+        receipt, data = self._receipt_for(item)
+        result = api.ReviewResult(text=data.get("text", ""), stop_reason=data.get("stop_reason", ""),
+                                  model=data.get("model", ""), usage=data.get("usage", {}),
+                                  refusal_category=data.get("refusal_category", ""))
+        log.info("Delivering %s from the review already paid for (no new charge)", Path(item.path).name)
+        report.recovered.append(Path(item.path).name)
+        self._finish(item, result, batch=bool(data.get("batch")), report=report,
+                     kept=(receipt, data))
+
+    # ------------------------------------------------------------- finish
     def _finish(self, item: Item, result: api.ReviewResult, batch: bool,
-                report: RunReport) -> float:
+                report: RunReport, kept: tuple[Path, dict] | None = None) -> float:
+        """Record a paid answer and deliver it. Returns what this call cost now
+        (0 when delivering a review an earlier run already paid for)."""
         manuscript = Path(item.path)
-        mode = "batch" if batch else "direct"
-        outcome = result.stop_reason or "unknown"
-        entry = self.ledger.record(self.cfg, manuscript.name, result.model, result.usage,
-                                   mode=mode, outcome=outcome, batch=batch)
-        item.cost_usd += entry.cost_usd
+        if kept is None:
+            mode = "batch" if batch else "direct"
+            outcome = result.stop_reason or "unknown"
+            entry = self.ledger.record(self.cfg, manuscript.name, result.model, result.usage,
+                                       mode=mode, outcome=outcome, batch=batch)
+            cost, charged_now = entry.cost_usd, entry.cost_usd
+            receipt_data = {"path": item.path, "sha256": item.sha256, "paid_at": entry.when,
+                            "cost_usd": cost, "batch": batch, "model": result.model,
+                            "stop_reason": result.stop_reason, "refusal_category": result.refusal_category,
+                            "usage": result.usage, "text": result.text, "outputs": {}}
+            receipt: Path | None = self._receipt_path(item)
+            if not self._write_receipt(receipt, receipt_data):
+                receipt = None
+        else:
+            receipt, receipt_data = kept
+            cost, charged_now = float(receipt_data.get("cost_usd", 0.0)), 0.0
+        outputs = receipt_data.setdefault("outputs", {})
+        item.cost_usd += cost
         item.attempts += 1
 
         if result.stop_reason == "refusal":
             reason = f"declined by the model ({result.refusal_category or 'no category given'})"
             item.attempts = max(item.attempts, self.cfg.max_attempts)  # retrying would only decline again
             self.state.set(item, FAILED, reason)
+            self._settle(receipt)
             report.failed.append(f"{manuscript.name}: {reason}")
-            return entry.cost_usd
+            return charged_now
         if not result.text.strip():
             self.state.set(item, PENDING if item.attempts < self.cfg.max_attempts else FAILED,
                            "the answer had no review text")
+            self._settle(receipt)
             report.failed.append(f"{manuscript.name}: the answer had no review text")
-            return entry.cost_usd
+            return charged_now
+
+        def note_outputs() -> None:
+            if receipt is not None:
+                self._write_receipt(receipt, receipt_data)
+
+        def kept_file(kind: str) -> Path | None:
+            p = outputs.get(kind)
+            return Path(p) if p and Path(p).exists() else None
 
         note = CUT_OFF_NOTE if result.stop_reason == "max_tokens" else ""
         folder = output_folder(self.cfg, manuscript)
@@ -262,63 +352,86 @@ class Runner:
             folder = self.home / "reviews"
         markdown_folder = self.home / "review-text"
         word_error: OSError | None = None
-        while True:
-            out_path = free_review_path(self.cfg, manuscript, folder=folder,
-                                        markdown_folder=markdown_folder)
+        out_path = kept_file("word")
+        text_kept = kept_file("text")
+        if out_path is not None:
             title = out_path.stem
-            try:
-                build_review_docx(result.text, out_path, title=title,
-                                  reviewer=self.cfg.reviewer_name,
-                                  manuscript_name=manuscript.name, model=result.model, note=note)
-            except FileExistsError:
-                # Another writer selected the same name. Keep its file and try the next round.
-                if not (out_path.is_symlink() or out_path.exists()):
-                    raise
-                continue
-            except OSError as e:
-                # The review is already paid for: a locked folder or a full disk must not lose it
-                # or stop the run. The plain-text copy below keeps it, and the item is not sent again.
-                word_error = e
-                log.error("Could not save %s: %s", out_path, e)
-            break
+        else:
+            # A text copy saved by an earlier attempt fixes the name, so the Word file matches it.
+            first_choice = folder / f"{text_kept.stem}.docx" if text_kept is not None else None
+            while True:
+                if first_choice is not None:
+                    out_path, first_choice = first_choice, None
+                else:
+                    out_path = free_review_path(self.cfg, manuscript, folder=folder,
+                                                markdown_folder=markdown_folder)
+                title = out_path.stem
+                try:
+                    build_review_docx(result.text, out_path, title=title,
+                                      reviewer=self.cfg.reviewer_name,
+                                      manuscript_name=manuscript.name, model=result.model, note=note)
+                except FileExistsError:
+                    # Another writer selected the same name. Keep its file and try the next round.
+                    if not (out_path.is_symlink() or out_path.exists()):
+                        raise
+                    continue
+                except OSError as e:
+                    # The review is already paid for: a locked folder or a full disk must not lose it
+                    # or stop the run. The plain-text copy below and the receipt keep it, and the
+                    # item is not sent again.
+                    word_error = e
+                    log.error("Could not save %s: %s", out_path, e)
+                else:
+                    outputs["word"] = str(out_path)
+                    note_outputs()
+                break
         # Plain-text copy for GPT/Vibe, kept in the bot's own folder so the reviews folder holds only Word files.
-        md_path: Path | None = markdown_folder / f"{title}.md"
-        markdown_text = f"# {title}\n\n" + (f"**{note}**\n\n" if note else "") + tidy(result.text) + "\n"
-        copy_no = 2
-        while True:
-            try:
-                write_review_markdown(markdown_text, md_path)
-            except FileExistsError:
-                # Preserve the existing copy even if it appeared after the Word file was saved.
-                if not (md_path.is_symlink() or md_path.exists()):
-                    raise
-                md_path = markdown_folder / f"{title} - Copy {copy_no}.md"
-                copy_no += 1
-                continue
-            except OSError as e:
-                log.error("Could not save the plain-text copy %s: %s", md_path, e)
-                md_path = None
-            break
+        md_path: Path | None = text_kept
+        if md_path is None:
+            md_path = markdown_folder / f"{title}.md"
+            markdown_text = f"# {title}\n\n" + (f"**{note}**\n\n" if note else "") + tidy(result.text) + "\n"
+            copy_no = 2
+            while True:
+                try:
+                    write_review_markdown(markdown_text, md_path)
+                except FileExistsError:
+                    # Preserve the existing copy even if it appeared after the Word file was saved.
+                    if not (md_path.is_symlink() or md_path.exists()):
+                        raise
+                    md_path = markdown_folder / f"{title} - Copy {copy_no}.md"
+                    copy_no += 1
+                    continue
+                except OSError as e:
+                    log.error("Could not save the plain-text copy %s: %s", md_path, e)
+                    md_path = None
+                else:
+                    outputs["text"] = str(md_path)
+                    note_outputs()
+                break
         if word_error is not None:
             if md_path is not None:
                 why = (f"paid for, but the Word file could not be saved ({word_error}); "
                        f"the review text is kept in {md_path}")
                 item.review_path = str(md_path)
                 self.state.set(item, DONE, why)
+                self._settle(receipt)
             else:
-                why = f"paid for, but neither the Word file nor the text copy could be saved ({word_error})"
+                where = f"; the review text is kept in {receipt}" if receipt is not None else ""
+                why = f"paid for, but neither the Word file nor the text copy could be saved ({word_error}){where}"
                 item.attempts = max(item.attempts, self.cfg.max_attempts)  # never paid for again unasked
                 self.state.set(item, FAILED, why)
+                # The receipt stays: it holds the only copy, and the next run delivers it.
             report.failed.append(f"{manuscript.name}: {why}")
-            return entry.cost_usd
+            return charged_now
         report.reviews.append({"manuscript": str(manuscript), "review": str(out_path),
                                "markdown": str(md_path) if md_path else "",
-                               "usd": round(entry.cost_usd, 6), "model": result.model, "cut_off": bool(note)})
+                               "usd": round(cost, 6), "model": result.model, "cut_off": bool(note)})
         item.review_path = str(out_path)
         self.state.set(item, DONE, "cut off at the length limit" if note else "")
-        report.written.append(f"{out_path}  (${entry.cost_usd:.2f})")
-        log.info("Wrote %s for $%.2f", out_path, entry.cost_usd)
-        return entry.cost_usd
+        self._settle(receipt)
+        report.written.append(f"{out_path}  (${cost:.2f})")
+        log.info("Wrote %s for $%.2f", out_path, cost)
+        return charged_now
 
     def collect_batches(self, report: RunReport) -> None:
         still_open = []
@@ -388,6 +501,15 @@ class Runner:
             candidates = scan(cfg)
         pending = self.queue(candidates, force=force or only_file is not None, report=report,
                              override_protected=force)
+
+        # Reviews already paid for are delivered first, from what was kept, with no API call.
+        for item in [i for i in pending if self._receipt_for(i) is not None]:
+            pending.remove(item)
+            if dry_run:
+                report.planned.append(f"{Path(item.path).name}: already paid for; the kept review "
+                                      "would be delivered (no new charge)")
+                continue
+            self._recover(item, report)
 
         budget = Budget(cfg, self.ledger.spent(), self.state.reserved())
         budget.run_used = report.spent_usd  # batch results collected above count toward this run

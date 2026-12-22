@@ -385,3 +385,128 @@ def test_a_text_copy_that_cannot_be_saved_does_not_undo_a_saved_review(cfg, home
     report = runner_with(cfg, home, FakeClient()).run()
     assert (books / "ZZ Mv1 REV Claude - Fictional.docx").exists()
     assert len(report.reviews) == 1 and report.reviews[0]["markdown"] == ""
+
+
+PAID = ("stream", "create", "beta_stream", "batch_create")
+
+
+def _paid(client):
+    return [c for c in client.calls if c[0] in PAID]
+
+
+def _final_state_save_fails(monkeypatch):
+    """The state file cannot be replaced once a review has been paid for (locked by a sync program)."""
+    real_save = State.save
+
+    def save(self):
+        if any(i.status in ("done", "failed") for i in self.items.values()):
+            raise PermissionError(13, "state.json is locked by another program")
+        real_save(self)
+
+    monkeypatch.setattr(State, "save", save)
+
+
+@pytest.mark.parametrize("text_copy_saved", [True, False])
+def test_a_paid_review_is_not_paid_again_when_the_state_file_also_cannot_be_saved(
+        cfg, home, books, monkeypatch, text_copy_saved):
+    from manuscript_review_bot import runner
+
+    make_manuscript(books, "ZZ Mv1 - Fictional.docx")
+
+    def locked(*args, **kwargs):
+        raise PermissionError(13, "The file is being used by another process")
+
+    monkeypatch.setattr(runner, "build_review_docx", locked)
+    if not text_copy_saved:
+        monkeypatch.setattr(runner, "write_review_markdown", locked)
+    _final_state_save_fails(monkeypatch)
+    first = FakeClient([fake_message(text="Invented review one")])
+    with pytest.raises(OSError):
+        runner_with(cfg, home, first).run()
+    assert len(_paid(first)) == 1
+    assert len((home / "usage.jsonl").read_text().splitlines()) == 1
+
+    monkeypatch.undo()  # storage works again; the program starts fresh
+    again = FakeClient([fake_message(text="Invented review two")])
+    runner_with(cfg, home, again).run()
+    assert _paid(again) == [], "a review already paid for is not paid for again"
+    assert len((home / "usage.jsonl").read_text().splitlines()) == 1
+    review = books / "ZZ Mv1 REV Claude - Fictional.docx"
+    assert review.exists(), "the paid review is delivered from what was kept"
+    assert "Invented review one" in "\n".join(p.text for p in docx.Document(str(review)).paragraphs)
+    item = State(home / "state.json").items[str(books / "ZZ Mv1 - Fictional.docx")]
+    assert item.status == "done" and item.review_path == str(review)
+
+
+def test_a_saved_review_whose_state_could_not_be_recorded_is_not_paid_again_or_copied(cfg, home, books, monkeypatch):
+    make_manuscript(books, "ZZ Mv1 - Fictional.docx")
+    _final_state_save_fails(monkeypatch)
+    first = FakeClient([fake_message(text="Invented review one")])
+    with pytest.raises(OSError):
+        runner_with(cfg, home, first).run()
+    monkeypatch.undo()
+    again = FakeClient()
+    runner_with(cfg, home, again).run()
+    assert _paid(again) == []
+    assert sorted(p.name for p in books.glob("*REV*")) == ["ZZ Mv1 REV Claude - Fictional.docx"], "no Round 2 copy"
+    assert sorted(p.name for p in (home / "review-text").glob("*.md")) == ["ZZ Mv1 REV Claude - Fictional.md"]
+    assert State(home / "state.json").items[str(books / "ZZ Mv1 - Fictional.docx")].status == "done"
+    assert not list((home / "paid").glob("*.json")), "the receipt is settled once the state is recorded"
+
+
+def test_a_declined_answer_whose_state_could_not_be_recorded_is_not_sent_again(cfg, home, books, monkeypatch):
+    make_manuscript(books, "ZZ Mv1 - Fictional.docx")
+    _final_state_save_fails(monkeypatch)
+    first = FakeClient([fake_message(text="", stop_reason="refusal", category="other")])
+    with pytest.raises(OSError):
+        runner_with(cfg, home, first).run()
+    monkeypatch.undo()
+    again = FakeClient()
+    runner_with(cfg, home, again).run()
+    assert _paid(again) == []
+    assert State(home / "state.json").items[str(books / "ZZ Mv1 - Fictional.docx")].status == FAILED
+
+
+def test_a_review_kept_only_in_its_receipt_is_delivered_when_storage_works_again(cfg, home, books, monkeypatch):
+    from manuscript_review_bot import runner
+
+    make_manuscript(books, "ZZ Mv1 - Fictional.docx")
+
+    def full_disk(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(runner, "build_review_docx", full_disk)
+    monkeypatch.setattr(runner, "write_review_markdown", full_disk)
+    report = runner_with(cfg, home, FakeClient([fake_message(text="Invented review one")])).run()
+    assert any("kept in" in f for f in report.failed)
+    monkeypatch.undo()
+    again = FakeClient()
+    report = runner_with(cfg, home, again).run()
+    assert _paid(again) == []
+    assert report.recovered == ["ZZ Mv1 - Fictional.docx"] and report.spent_usd == 0
+    review = books / "ZZ Mv1 REV Claude - Fictional.docx"
+    assert "Invented review one" in "\n".join(p.text for p in docx.Document(str(review)).paragraphs)
+    assert len((home / "usage.jsonl").read_text().splitlines()) == 1
+
+
+def test_a_dry_run_only_lists_a_kept_review(cfg, home, books, monkeypatch):
+    make_manuscript(books, "ZZ Mv1 - Fictional.docx")
+    _final_state_save_fails(monkeypatch)
+    with pytest.raises(OSError):
+        runner_with(cfg, home, FakeClient()).run()
+    monkeypatch.undo()
+    before = sorted(p.name for p in books.glob("*REV*"))
+    report = runner_with(cfg, home, FakeClient()).run(dry_run=True)
+    assert any("already paid for" in p for p in report.planned)
+    assert sorted(p.name for p in books.glob("*REV*")) == before
+    assert list((home / "paid").glob("*.json")), "a dry run settles nothing"
+
+
+def test_a_finished_review_leaves_no_receipt_and_a_forced_rerun_still_pays(cfg, home, books):
+    make_manuscript(books, "ZZ Mv1 - Fictional.docx")
+    runner_with(cfg, home, FakeClient()).run()
+    assert not list((home / "paid").glob("*.json"))
+    rerun = FakeClient()
+    runner_with(cfg, home, rerun).run(force=True)
+    assert len(_paid(rerun)) == 1
+    assert (books / "ZZ Mv1 REV Claude - Round 2.docx").exists()
