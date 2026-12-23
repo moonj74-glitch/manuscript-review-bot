@@ -574,3 +574,26 @@ def test_a_receipt_from_before_this_change_is_read_as_already_logged(cfg, home, 
     runner_with(cfg, home, again).run()
     assert _paid(again) == []
     assert len((home / "usage.jsonl").read_text().splitlines()) == 1
+
+
+def test_a_batch_answer_collected_before_a_stop_is_not_logged_twice_or_copied(cfg, home, books, monkeypatch):
+    make_manuscript(books / "a", "AA Mv1 - Book A.docx")
+    cfg.use_batch = True
+    client = FakeClient()
+    runner_with(cfg, home, client).run()
+    client.batch_store["msgbatch_1"]["ended"] = True
+    _final_state_save_fails(monkeypatch)
+    with pytest.raises(OSError):
+        runner_with(cfg, home, client).run()
+    monkeypatch.undo()
+    assert len((home / "usage.jsonl").read_text().splitlines()) == 1
+    report = runner_with(cfg, home, client).run()
+    assert len((home / "usage.jsonl").read_text().splitlines()) == 1, "the batch answer's cost is logged once"
+    assert report.recovered == ["AA Mv1 - Book A.docx"] and report.spent_usd == 0
+    assert sorted(p.name for p in books.rglob("*REV*")) == ["AA Mv1 REV Claude - Book A.docx"], "no Round 2 copy"
+    state = State(home / "state.json")
+    item = state.items[str(books / "a" / "AA Mv1 - Book A.docx")]
+    # Same end state as a batch collected without a stop (that path also ends "skipped" today).
+    assert state.batches == [] and item.status in ("done", "skipped")
+    assert item.review_path.endswith("AA Mv1 REV Claude - Book A.docx")
+    assert not list((home / "paid").glob("*.json"))

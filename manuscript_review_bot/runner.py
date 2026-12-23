@@ -495,6 +495,12 @@ class Runner:
                     self.state.set(item, status, f"batch {problem}")
                     report.failed.append(f"{Path(path).name}: batch {problem}")
                     continue
+                if self._receipt_for(item) is not None:
+                    # An earlier run collected this answer and logged its cost, then stopped before
+                    # recording it. Deliver what was kept; reading the batch again costs nothing and
+                    # must not log the cost twice or write a second copy.
+                    self._recover(item, report)
+                    continue
                 report.spent_usd += self._finish(item, result, batch=True, report=report)
             # Anything the batch never answered goes back in line.
             for path in batch.custom_ids.values():
