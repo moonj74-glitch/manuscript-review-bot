@@ -277,16 +277,33 @@ class Runner:
         except OSError as e:
             log.warning("Could not remove %s: %s", self._call_path, e)
 
-    def _count_call(self, why: str) -> float:
-        """Log the most the noted call could have cost, then forget it. Returns that amount."""
+    def _count_call(self, why: str, held: tuple[str, str, float] | None = None) -> float:
+        """Log the most the noted call could have cost, then forget it. Returns that amount.
+
+        held is (manuscript, model, worst case) for a call this run is making right now. It is
+        used when the note can't be read back, for instance because it could not be written in
+        the first place (another program held the file), so a broken call is never logged as $0.
+        """
         try:
             note = json.loads(self._call_path.read_text(encoding="utf-8"))
             usd = float(note["usd"])
         except FileNotFoundError:
-            return 0.0
+            note = None
+            if held is None:
+                return 0.0
         except (OSError, ValueError, KeyError, TypeError) as e:
-            log.error("Could not read %s (%s); leaving it for the next run", self._call_path, e)
-            return 0.0
+            note = None
+            if held is None:
+                log.error("Could not read %s (%s); leaving it for the next run", self._call_path, e)
+                return 0.0
+            log.error("Could not read %s (%s); counting the amount held for this call", self._call_path, e)
+        if note is None:
+            manuscript, model, usd = held
+            self.ledger.record_unknown(manuscript, model, usd,
+                                       why + "; the in-progress note was missing, so the amount held for it is used")
+            log.warning("Counting $%.2f for %s: %s", usd, manuscript, why)
+            self._clear_call()
+            return usd
         self.ledger.record_unknown(note.get("manuscript", ""), note.get("model", ""), usd, why)
         log.warning("Counting $%.2f for %s: %s", usd, note.get("manuscript", "?"), why)
         self._clear_call()
@@ -318,7 +335,8 @@ class Runner:
             if isinstance(e, Exception) and api.cost_nothing(e):
                 self._clear_call()
             elif isinstance(e, Exception):
-                counted = self._count_call(f"the call ended with {type(e).__name__}")
+                counted = self._count_call(f"the call ended with {type(e).__name__}",
+                                           held=(Path(item.path).name, self.cfg.model, worst))
                 budget.charge(counted)
                 report.spent_usd += counted
                 item.cost_usd += counted

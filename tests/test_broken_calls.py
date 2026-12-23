@@ -142,3 +142,46 @@ def test_the_client_does_not_retry_by_itself(monkeypatch):
     monkeypatch.setenv("BACKGROUND_ANTHROPIC_API_KEY", "sk-ant-test")
     runner_mod.make_client()
     assert seen.get("max_retries") == 0
+
+
+def test_a_broken_call_is_counted_even_when_the_note_could_not_be_written(cfg, home, books, monkeypatch):
+    """Finding F1 (independent check, Dec 23): the note can't be written (Windows refuses while another
+    program holds the file) and then the call breaks. The amount held in memory is logged, not $0."""
+    make_manuscript(books, "TP Mv6 - The Third Presence.docx")
+    real = Runner._write_receipt
+
+    def refuse_note(self, path, data):
+        if path.name == "call-in-progress.json":
+            return False  # what _write_receipt returns when the write is refused
+        return real(self, path, data)
+    monkeypatch.setattr(Runner, "_write_receipt", refuse_note)
+    report = runner_with(cfg, home, failing_client(broke_off())).run()
+    rows = ledger(home)
+    assert len(rows) == 1 and rows[0]["cost_usd"] == pytest.approx(worst(cfg))
+    assert "note was missing" in rows[0]["outcome"]
+    assert report.spent_usd == pytest.approx(worst(cfg))
+
+
+def test_an_unreadable_note_during_a_call_still_counts_once(cfg, home, books, monkeypatch):
+    make_manuscript(books, "TP Mv6 - The Third Presence.docx")
+    real = Runner._write_receipt
+
+    def garble_note(self, path, data):
+        if path.name == "call-in-progress.json":
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("{garbled", encoding="utf-8")
+            return True
+        return real(self, path, data)
+    monkeypatch.setattr(Runner, "_write_receipt", garble_note)
+    runner_with(cfg, home, failing_client(broke_off())).run()
+    monkeypatch.setattr(Runner, "_write_receipt", real)
+    runner_with(cfg, home, FakeClient()).run()  # the next run must not count it again
+    unknown = [r for r in ledger(home) if r["outcome"].startswith("cost unknown")]
+    assert len(unknown) == 1 and unknown[0]["cost_usd"] == pytest.approx(worst(cfg))
+
+
+def test_a_run_stopped_with_no_note_counts_nothing_twice(cfg, home, books):
+    """With no note and nothing held (a fresh run start), nothing is invented."""
+    make_manuscript(books, "TP Mv6 - The Third Presence.docx")
+    runner_with(cfg, home, FakeClient()).run()
+    assert not [r for r in ledger(home) if r["outcome"].startswith("cost unknown")]
