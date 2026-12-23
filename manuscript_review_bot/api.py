@@ -80,6 +80,20 @@ def count_input_tokens(client, params: dict) -> int:
     return int(resp.input_tokens)
 
 
+def cost_nothing(e: Exception) -> bool:
+    """Was the call surely turned away before any work was done?
+
+    Too many requests, overloaded, a refused request or no connection at all cost nothing.
+    A call that broke off partway, timed out or hit a server error may have been billed.
+    """
+    status = getattr(e, "status_code", None)
+    if isinstance(status, int) and status >= 400:
+        return status < 500 or status in (503, 529)
+    if type(e).__name__ in ("AuthenticationError", "PermissionDeniedError"):
+        return True
+    return type(getattr(e, "__cause__", None)).__name__ in ("ConnectError", "ConnectTimeout")
+
+
 def review_direct(client, cfg: Config, params: dict) -> ReviewResult:
     """One streamed review. Streaming keeps long answers from timing out."""
     if cfg.use_fallbacks:

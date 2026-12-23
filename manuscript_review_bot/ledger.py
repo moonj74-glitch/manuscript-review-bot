@@ -77,6 +77,21 @@ class Ledger:
             f.write(json.dumps(entry.__dict__) + "\n")
         return entry
 
+    def record_unknown(self, manuscript: str, model: str, cost_usd: float, why: str) -> UsageEntry:
+        """A call whose real cost never came back: log the most it could have cost."""
+        now = datetime.now()
+        entry = UsageEntry(
+            when=now.isoformat(timespec="seconds"), month=month_key(now), manuscript=manuscript,
+            model=model, mode="direct", input_tokens=0, output_tokens=0,
+            cache_creation_input_tokens=0, cache_read_input_tokens=0,
+            cost_usd=round(float(cost_usd), 6),
+            outcome=f"cost unknown ({why}); the most it could be is counted",
+        )
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry.__dict__) + "\n")
+        return entry
+
     def entries(self) -> list[dict]:
         if not self.path.exists():
             return []

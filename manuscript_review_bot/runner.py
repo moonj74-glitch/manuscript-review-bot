@@ -186,7 +186,9 @@ def make_client() -> anthropic.Anthropic:
     if not key:
         raise ConfigError(f"{KEY_ENV} is not set. Set it with: setx {KEY_ENV} \"sk-ant-...\" "
                           "then sign out of Windows and back in.")
-    return anthropic.Anthropic(api_key=key, max_retries=4)
+    # No retries inside the library: a retried call can be billed twice and never logged.
+    # A busy or failed call waits for the next run instead.
+    return anthropic.Anthropic(api_key=key, max_retries=0)
 
 
 class Runner:
@@ -252,6 +254,76 @@ class Runner:
     def _receipt_path(self, item: Item) -> Path:
         tag = hashlib.sha1(item.path.encode()).hexdigest()[:12]
         return self.home / "paid" / f"{item.sha256}-{tag}.json"
+
+    # ------------------------------------------------- calls in progress
+    # A direct review is noted before it is sent, with the most it could cost. If the
+    # program stops during the call (a crash, a power cut) or the call breaks off, that
+    # most is logged, so the monthly cap still sees money the API may have charged.
+
+    @property
+    def _call_path(self) -> Path:
+        return self.home / "call-in-progress.json"
+
+    def _note_call(self, item: Item, model: str, worst: float) -> None:
+        self._write_receipt(self._call_path, {
+            "path": item.path, "manuscript": Path(item.path).name, "model": model,
+            "usd": worst, "started_at": datetime.now().isoformat(timespec="seconds")})
+
+    def _clear_call(self) -> None:
+        try:
+            self._call_path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            log.warning("Could not remove %s: %s", self._call_path, e)
+
+    def _count_call(self, why: str) -> float:
+        """Log the most the noted call could have cost, then forget it. Returns that amount."""
+        try:
+            note = json.loads(self._call_path.read_text(encoding="utf-8"))
+            usd = float(note["usd"])
+        except FileNotFoundError:
+            return 0.0
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            log.error("Could not read %s (%s); leaving it for the next run", self._call_path, e)
+            return 0.0
+        self.ledger.record_unknown(note.get("manuscript", ""), note.get("model", ""), usd, why)
+        log.warning("Counting $%.2f for %s: %s", usd, note.get("manuscript", "?"), why)
+        self._clear_call()
+        return usd
+
+    def _settle_earlier_call(self) -> None:
+        """A review an earlier run was in the middle of: count it, unless its answer was kept."""
+        try:
+            note = json.loads(self._call_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError) as e:
+            log.error("Could not read %s (%s); leaving it for the next run", self._call_path, e)
+            return
+        item = self.state.items.get(note.get("path", "")) if isinstance(note, dict) else None
+        if item is not None and self._receipt_for(item) is not None:
+            self._clear_call()  # the kept answer is delivered and logged from its receipt
+            return
+        self._count_call("an earlier run stopped during this review")
+
+    def _review_direct(self, item: Item, params: dict, worst: float, budget: Budget,
+                       report: RunReport) -> api.ReviewResult:
+        """Send one direct review. If it fails in a way the API may still have charged for,
+        log the most it could have cost before passing the error on."""
+        self._note_call(item, self.cfg.model, worst)
+        try:
+            return api.review_direct(self.client, self.cfg, params)
+        except BaseException as e:
+            if isinstance(e, Exception) and api.cost_nothing(e):
+                self._clear_call()
+            elif isinstance(e, Exception):
+                counted = self._count_call(f"the call ended with {type(e).__name__}")
+                budget.charge(counted)
+                report.spent_usd += counted
+                item.cost_usd += counted
+            # Anything else (Ctrl+C, the program being stopped) leaves the note for the next run.
+            raise
 
     def _write_receipt(self, path: Path, data: dict) -> bool:
         try:
@@ -339,7 +411,10 @@ class Runner:
             receipt: Path | None = self._receipt_path(item)
             if not self._write_receipt(receipt, receipt_data):
                 receipt = None
+            if receipt is not None:
+                self._clear_call()  # the receipt now stands for this call
             cost = self._record_paid(manuscript.name, receipt_data)
+            self._clear_call()
             charged_now = cost
             if receipt is not None:
                 self._write_receipt(receipt, receipt_data)
@@ -532,6 +607,8 @@ class Runner:
     def _run(self, report, dry_run, limit, force, only_file) -> RunReport:
         cfg = self.cfg
         protected_versions(cfg)  # Validate before making any API calls, including batch polling.
+        if not dry_run:
+            self._settle_earlier_call()
         if not dry_run and self.state.batches:
             self.collect_batches(report)
 
@@ -619,7 +696,7 @@ class Runner:
             self.state.set(item, WORKING)
             log.info("Reviewing %s (%s input tokens, at most $%.2f)", manuscript.name, f"{tokens:,}", worst)
             try:
-                result = api.review_direct(self.client, cfg, params)
+                result = self._review_direct(item, params, worst, budget, report)
             except (anthropic.AuthenticationError, anthropic.PermissionDeniedError):
                 self.state.set(item, PENDING, "waiting for a working API key")
                 report.stopped_because = "the API key was refused (check BACKGROUND_ANTHROPIC_API_KEY)"
