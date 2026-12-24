@@ -54,7 +54,7 @@ def test_direct_review_writes_docx_logs_cost_and_is_not_repeated(cfg, home, book
     assert kinds == ["count_tokens", "beta_stream"]
     sent = client.calls[1][1]
     assert sent["model"] == "claude-opus-5-5"
-    assert sent["fallbacks"] == "default" and sent["betas"] == ["server-side-fallback-2026-07-01"]
+    assert sent["fallbacks"] == [{"model": "claude-opus-5", "max_tokens": sent["max_tokens"]}] and sent["betas"] == ["server-side-fallback-2026-07-01"]
     assert sent["thinking"] == {"type": "adaptive"} and sent["output_config"] == {"effort": "high"}
     assert "Chapter 1: Beginnings" in sent["messages"][0]["content"]
     assert ms.name in sent["messages"][0]["content"]
@@ -79,7 +79,7 @@ def test_fallbacks_can_be_turned_off(cfg, home, books):
 
 def test_monthly_cap_stops_before_spending(cfg, home, books):
     make_manuscript(books, "TP Mv6 - The Third Presence.docx")
-    cfg.monthly_cap_usd = 1.0  # one review could cost up to $0.40 + $1.28
+    cfg.monthly_cap_usd = 1.0  # one review could cost up to $3.78
     client = FakeClient()
     report = runner_with(cfg, home, client).run()
     assert [c[0] for c in client.calls] == ["count_tokens"]
@@ -89,7 +89,7 @@ def test_monthly_cap_stops_before_spending(cfg, home, books):
 def test_per_run_cap_and_review_limit(cfg, home, books):
     for code in ("AA", "BB", "CC"):
         make_manuscript(books / code, f"{code} Mv1 - Book {code}.docx")
-    cfg.per_run_cap_usd = 3.0  # each needs $1.68 of room and really costs $0.80, so two fit
+    cfg.per_run_cap_usd = 5.0  # each needs $3.78 of room (Opus 5.5, then Opus 5) and really costs $0.80, so two fit
     client = FakeClient()
     report = runner_with(cfg, home, client).run()
     assert len(report.written) == 2

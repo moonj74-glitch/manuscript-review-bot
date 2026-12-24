@@ -15,12 +15,25 @@ DEFAULT_MODEL = "claude-opus-5-5"
 # the highest listed price so the caps stay safe.
 DEFAULT_PRICES: dict[str, tuple[float, float]] = {
     "claude-fable-5-2": (8.00, 40.00),
+    "claude-fable-5-1": (10.00, 50.00),
     "claude-opus-5-5": (4.00, 20.00),
     "claude-opus-5": (5.00, 25.00),
     "claude-opus-4-8": (5.00, 25.00),
     "claude-sonnet-5-5": (2.00, 10.00),
     "claude-sonnet-5": (2.00, 10.00),
     "claude-haiku-5-5": (0.10, 0.50),
+}
+# A prompt over this many tokens is billed at every price above times this factor.
+# (platform.claude.com, "Pricing", read 2026-12-24)
+LONG_PROMPT = {"claude-haiku-5-5": (100_000, 5)}
+# Which model may answer when the requested one declines. Named here, not left to the API's "default",
+# because the most a review can cost is only known when every model that might run is known.
+FALLBACK_FOR = {
+    "claude-fable-5-2": "claude-opus-5",
+    "claude-fable-5-1": "claude-opus-5",
+    "claude-opus-5-5": "claude-opus-5",
+    "claude-opus-5": "claude-opus-4-8",
+    "claude-sonnet-5-5": "claude-sonnet-5",
 }
 
 
@@ -58,6 +71,9 @@ class Config:
     prices: dict[str, tuple[float, float]] = field(
         default_factory=lambda: dict(DEFAULT_PRICES)
     )
+
+    def fallback_model(self) -> str | None:
+        return FALLBACK_FOR.get(self.model) if self.use_fallbacks else None
 
     def price_for(self, model: str) -> tuple[float, float]:
         if model in self.prices:

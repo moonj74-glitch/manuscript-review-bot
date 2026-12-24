@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from .config import Config
+from .config import LONG_PROMPT, Config
 
 BATCH_DISCOUNT = 0.5        # the Message Batches API bills half price
 CACHE_WRITE_FACTOR = 1.25   # 5-minute cache write, relative to input price
@@ -19,20 +20,28 @@ def month_key(when: datetime | None = None) -> str:
 
 
 def cost_of(cfg: Config, model: str, usage: dict, batch: bool = False) -> float:
-    price_in, price_out = cfg.price_for(model)
-    tokens_in = (
-        usage.get("input_tokens", 0)
-        + CACHE_WRITE_FACTOR * usage.get("cache_creation_input_tokens", 0)
-        + CACHE_READ_FACTOR * usage.get("cache_read_input_tokens", 0)
-    )
-    dollars = (tokens_in * price_in + usage.get("output_tokens", 0) * price_out) / 1_000_000
+    """Counts every attempt: when a second model answered, the first one may have been billed too."""
+    dollars = 0.0
+    for part in usage.get("iterations") or [usage]:
+        name = part.get("model") or model
+        price_in, price_out = cfg.price_for(name)
+        fresh, written, read = (part.get(k, 0) for k in (
+            "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+        cost = ((fresh + CACHE_WRITE_FACTOR * written + CACHE_READ_FACTOR * read) * price_in
+                + part.get("output_tokens", 0) * price_out) / 1_000_000
+        for base, (limit, factor) in LONG_PROMPT.items():
+            if name.startswith(base) and fresh + written + read > limit:
+                cost *= factor
+        dollars += cost
     return dollars * (BATCH_DISCOUNT if batch else 1.0)
 
 
 def worst_case_cost(cfg: Config, input_tokens: int, batch: bool = False) -> float:
-    """The most one review could cost: its input plus a full-length answer."""
+    """The most one review could cost: its input plus a full-length answer, from every model that may run.
+    A batch never falls back to a second model."""
     usage = {"input_tokens": input_tokens, "output_tokens": cfg.max_output_tokens}
-    return cost_of(cfg, cfg.model, usage, batch=batch)
+    models = [cfg.model] + ([cfg.fallback_model()] if cfg.fallback_model() and not batch else [])
+    return sum(cost_of(cfg, m, usage, batch=batch) for m in models)
 
 
 @dataclass
@@ -92,19 +101,32 @@ class Ledger:
             f.write(json.dumps(entry.__dict__) + "\n")
         return entry
 
-    def entries(self) -> list[dict]:
-        if not self.path.exists():
-            return []
-        out = []
-        with open(self.path, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    try:
-                        out.append(json.loads(line))
-                    except json.JSONDecodeError:
+    def _read(self) -> tuple[list[dict], list[int]]:
+        """The entries, and the numbers of the lines that can't be counted."""
+        out, bad = [], []
+        if self.path.exists():
+            with open(self.path, encoding="utf-8", errors="replace") as f:
+                for number, line in enumerate(f, 1):
+                    if not line.strip():
                         continue
-        return out
+                    try:
+                        row = json.loads(line)
+                        ok = (isinstance(row["month"], str) and not isinstance(row["cost_usd"], bool)
+                              and 0 <= row["cost_usd"] < math.inf)
+                    except (ValueError, KeyError, TypeError):
+                        ok = False
+                    if ok:
+                        out.append(row)
+                    else:
+                        bad.append(number)
+        return out, bad
+
+    def entries(self) -> list[dict]:
+        return self._read()[0]
+
+    def unreadable_lines(self) -> list[int]:
+        """Lines whose cost can't be counted. While there are any, the caps can't be trusted."""
+        return self._read()[1]
 
     def spent(self, month: str | None = None) -> float:
         month = month or month_key()

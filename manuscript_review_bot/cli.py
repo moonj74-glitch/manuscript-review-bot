@@ -86,6 +86,7 @@ def cmd_status(args, home: Path) -> int:
     ledger = Ledger(home / "usage.jsonl")
     spent = ledger.spent()
     held = state.reserved()
+    unreadable = ledger.unreadable_lines()
     counts: dict[str, int] = {}
     for item in state.items.values():
         counts[item.status] = counts.get(item.status, 0) + 1
@@ -96,6 +97,7 @@ def cmd_status(args, home: Path) -> int:
             "spent_usd": round(spent, 6),
             "reserved_usd": round(held, 6),
             "monthly_cap_usd": cfg.monthly_cap_usd,
+            "unreadable_usage_lines": unreadable,
             "queue": counts,
             "items": [
                 {"status": item.status, "file": Path(item.path).name, "note": item.note}
@@ -110,12 +112,14 @@ def cmd_status(args, home: Path) -> int:
         return 0
     print(f"Month {month_key()}: spent ${spent:.2f}, held for open batches ${held:.2f}, "
           f"cap ${cfg.monthly_cap_usd:.2f}")
+    if unreadable:
+        print(f"Lines that can't be read in {ledger.path}: {unreadable}. No review is sent until they are fixed.")
     print("Queue: " + (", ".join(f"{k} {v}" for k, v in sorted(counts.items())) or "empty"))
     for item in sorted(state.items.values(), key=lambda i: i.updated, reverse=True)[:20]:
         note = f"  ({item.note})" if item.note else ""
         print(f"  {item.status:8} {Path(item.path).name}{note}")
     for b in state.batches:
-        print(f"Open batch {b.batch_id}: {len(b.custom_ids)} reviews, sent {b.submitted}")
+        print(f"Open batch {b.batch_id or '(not confirmed yet)'}: {len(b.custom_ids)} reviews, sent {b.submitted}")
     print(f"Manuscripts in the watch folders right now: {len(ready)}")
     return 0
 

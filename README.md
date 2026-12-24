@@ -14,7 +14,7 @@ It never takes over the screen, mouse, keyboard or browser. It only reads the wa
 4. For each one left, asks the API to count its tokens, works out the most that review could cost, and starts it only if that still fits under both spending caps.
 5. Streams the review from `claude-opus-5-5` (adaptive thinking, effort `high`), writes the `.docx`, and logs the real cost.
 
-A typical 90,000-word book is about 130,000 tokens in. At Opus 5.5 prices ($4 in, $20 out per million tokens) a review costs roughly $0.75 to $1.50. The cap check uses the worst case (input plus a full 64,000-token answer, about $1.90 for that book), so the caps cannot be passed.
+A typical 90,000-word book is about 130,000 tokens in. At Opus 5.5 prices ($4 in, $20 out per million tokens) a review costs roughly $0.75 to $1.50. The cap check uses the worst case (input plus a full 64,000-token answer from Opus 5.5 and from the second model, about $4.05 for that book), so the caps cannot be passed.
 
 ## Install on Windows (once)
 
@@ -95,8 +95,8 @@ For scripts and AI agents (Vibe, GPT): add `--json` to `run`, `status`, `usage` 
 | `model` | `claude-opus-5-5` | Claude model |
 | `effort` | `high` | low, medium, high, xhigh or max |
 | `max_output_tokens` | 64000 | Longest review allowed |
-| `use_fallbacks` | true | If Opus declines for a policy reason, the API finishes on its default fallback model |
-| `use_batch` | false | Half price; results arrive by the next run |
+| `use_fallbacks` | true | If Opus declines for a policy reason, the API finishes on a second model (Opus 5.5 hands over to Opus 5). The caps count both |
+| `use_batch` | false | Half price; results arrive by the next run. The batch is written down before it is sent, and a batch whose reply was lost is looked up, not sent again |
 | `only_full_manuscripts` | true | Only `CODE Mv#` files |
 | `latest_version_only` | true | Only the newest version of each book per folder |
 | `min_age_minutes` | 30 | Leave recently changed files alone |
@@ -111,7 +111,7 @@ All in `%LOCALAPPDATA%\ManuscriptReviewBot\`:
 
 - `config.toml`: settings
 - `state.json`: the queue. If the PC shuts down mid-review, that book goes back in line next run.
-- `usage.jsonl`: every paid call with tokens and dollars
+- `usage.jsonl`: every paid call with tokens and dollars. If a line in it can't be read, no review is sent until it is fixed
 - `run.log`: what each run did
 - `review-text\`: a Markdown copy of every review (same name as the Word file), for GPT or other tools. It is kept here, not in the reviews folder, so that folder holds only Word files.
 - `call-in-progress.json`: written just before each direct review is sent, with the most that review could cost. If the call breaks off partway, times out or hits a server error, or the program stops during it (a crash, a power cut), that most is written to `usage.jsonl` as "cost unknown", so the monthly cap still counts money the API may have charged. A call that was turned away before any work (too many requests, overloaded, refused, no connection) costs nothing and is not logged. If the review's answer was already kept in `paid\`, the kept answer is logged instead, once. The program does not let the API library retry a call by itself, since each retry could be charged; a busy call waits for the next run.

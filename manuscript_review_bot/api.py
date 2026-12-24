@@ -52,7 +52,11 @@ def usage_dict(usage) -> dict:
     if usage is None:
         return {}
     keys = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
-    return {k: int(getattr(usage, k, 0) or 0) for k in keys}
+    counts = lambda u: {k: int(getattr(u, k, 0) or 0) for k in keys}  # noqa: E731
+    out = counts(usage)
+    # The numbers above cover only the attempt that answered; iterations has every attempt.
+    parts = [{"model": str(getattr(p, "model", "") or ""), **counts(p)} for p in getattr(usage, "iterations", None) or []]
+    return {**out, "iterations": parts} if parts else out
 
 
 def to_result(message, requested_model: str) -> ReviewResult:
@@ -96,11 +100,12 @@ def cost_nothing(e: Exception) -> bool:
 
 def review_direct(client, cfg: Config, params: dict) -> ReviewResult:
     """One streamed review. Streaming keeps long answers from timing out."""
-    if cfg.use_fallbacks:
-        # If the model declines for a policy reason, the API retries on its
-        # default fallback model inside the same call instead of stopping.
+    if cfg.fallback_model():
+        # If the model declines for a policy reason, the API retries on the
+        # named fallback model inside the same call instead of stopping.
         stream = client.beta.messages.stream(
-            **params, betas=[FALLBACK_BETA], fallbacks="default",
+            **params, betas=[FALLBACK_BETA],
+            fallbacks=[{"model": cfg.fallback_model(), "max_tokens": params["max_tokens"]}],
         )
     else:
         stream = client.messages.stream(**params)
@@ -114,6 +119,18 @@ def submit_batch(client, requests: list[tuple[str, dict]]) -> str:
         requests=[{"custom_id": cid, "params": params} for cid, params in requests]
     )
     return batch.id
+
+
+def batches_since(client, since: float, size: int) -> list[str]:
+    """Ids of batches with this many requests made at or after this time (seconds since 1970)."""
+    found = []
+    for batch in client.messages.batches.list(limit=100):  # newest first
+        if batch.created_at.timestamp() < since:
+            break
+        counts = batch.request_counts
+        if size == sum(getattr(counts, k, 0) or 0 for k in ("processing", "succeeded", "errored", "canceled", "expired")):
+            found.append(batch.id)
+    return found
 
 
 def batch_ended(client, batch_id: str) -> bool:

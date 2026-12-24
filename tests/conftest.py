@@ -1,5 +1,6 @@
 import os
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -76,14 +77,22 @@ class FakeClient:
         self.calls = []
         self.tokens = tokens
         self.batch_store = {}
+        self.lose_reply = None  # an exception: the batch arrives, but the reply does not
         outer = self
 
         class _Batches:
             def create(self, requests):
                 outer.calls.append(("batch_create", requests))
                 bid = f"msgbatch_{len(outer.batch_store) + 1}"
-                outer.batch_store[bid] = {"requests": list(requests), "ended": False}
+                outer.batch_store[bid] = {"requests": list(requests), "ended": False, "at": datetime.now(timezone.utc)}
+                if outer.lose_reply is not None:
+                    raise outer.lose_reply
                 return SimpleNamespace(id=bid)
+
+            def list(self, limit=20):
+                for bid, b in reversed(outer.batch_store.items()):
+                    yield SimpleNamespace(id=bid, created_at=b["at"], request_counts=SimpleNamespace(
+                        processing=len(b["requests"]), succeeded=0, errored=0, canceled=0, expired=0))
 
             def retrieve(self, bid):
                 return SimpleNamespace(processing_status="ended" if outer.batch_store[bid]["ended"] else "in_progress")

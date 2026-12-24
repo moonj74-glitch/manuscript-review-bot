@@ -563,9 +563,41 @@ class Runner:
         log.info("Wrote %s for $%.2f", out_path, cost)
         return charged_now
 
+    def _find_batch(self, batch: OpenBatch, report: RunReport) -> bool:
+        """An earlier run stopped, or lost the connection, while sending this batch. Ask the API whether it
+        arrived. True: found. False: it never arrived (its books go back in line) or it is not certain yet."""
+        known = {b.batch_id for b in self.state.batches}
+        waiting = f"{len(batch.custom_ids)} reviews sent {batch.submitted} are not settled, so they are not sent again"
+        try:
+            # shortcut: five minutes of slack for this PC's clock, raise it if the clock is further off
+            found = [b for b in api.batches_since(self.client, batch.sent_at - 300, len(batch.custom_ids)) if b not in known]
+        except anthropic.APIError as e:
+            log.warning("%s: %s", waiting, e)
+            return False
+        if len(found) == 1:
+            batch.batch_id = found[0]
+            self.state.save()
+            return True
+        if found:
+            report.failed.append(f"{waiting}: {len(found)} batches could be the one ({', '.join(found)})")
+            return False
+        if time.time() - batch.sent_at < 900:  # it could still be on its way
+            log.warning("%s: checking again next run", waiting)
+            return False
+        for path in batch.custom_ids.values():
+            item = self.state.items.get(path)
+            if item is not None and item.status == BATCHED:
+                item.status, item.note = PENDING, "the batch never reached the API"
+        batch.custom_ids = {}
+        return False
+
     def collect_batches(self, report: RunReport) -> None:
         still_open = []
         for batch in self.state.batches:
+            if not batch.batch_id and not self._find_batch(batch, report):
+                if batch.custom_ids:
+                    still_open.append(batch)
+                continue
             try:
                 ended = api.batch_ended(self.client, batch.batch_id)
             except anthropic.APIError as e:
@@ -648,6 +680,13 @@ class Runner:
                                       "would be delivered (no new charge)")
                 continue
             self._recover(item, report)
+
+        bad = self.ledger.unreadable_lines()
+        if bad:
+            report.stopped_because = (f"line {bad[0]} of {self.ledger.path} can't be read"
+                                      + (f" (and {len(bad) - 1} more)" if len(bad) > 1 else "")
+                                      + ", so this month's spending can't be checked. Nothing was sent")
+            return report
 
         budget = Budget(cfg, self.ledger.spent(), self.state.reserved())
         budget.run_used = report.spent_usd  # batch results collected above count toward this run
@@ -742,18 +781,28 @@ class Runner:
             report.spent_usd += spent
 
         if batch_requests:
+            # Written down before it is sent: a crash or a lost reply must never mean sending the books twice.
+            note = OpenBatch(
+                batch_id="", reserved_usd=sum(w for _, w in batch_items),
+                custom_ids={cid: item.path for (cid, _), (item, _) in zip(batch_requests, batch_items)},
+                submitted=time.strftime("%Y-%m-%d %H:%M:%S"), sent_at=time.time())
+            self.state.batches.append(note)
+            for item, _ in batch_items:
+                item.status = BATCHED
+            self.state.save()
             try:
-                batch_id = api.submit_batch(self.client, batch_requests)
+                note.batch_id = api.submit_batch(self.client, batch_requests)
             except anthropic.APIError as e:
                 report.stopped_because = f"could not send the batch: {e}"
+                if api.cost_nothing(e):
+                    self.state.batches.remove(note)
+                    for item, _ in batch_items:
+                        item.status = PENDING
+                    self.state.save()
+                else:
+                    report.stopped_because += ". It may have arrived, so the next run looks for it before sending anything again"
             else:
-                reserved = sum(w for _, w in batch_items)
-                self.state.batches.append(OpenBatch(
-                    batch_id=batch_id, reserved_usd=reserved,
-                    custom_ids={cid: item.path for (cid, _), (item, _) in zip(batch_requests, batch_items)},
-                    submitted=time.strftime("%Y-%m-%d %H:%M:%S")))
                 for item, _ in batch_items:
-                    self.state.set(item, BATCHED, f"in batch {batch_id}")
+                    self.state.set(item, BATCHED, f"in batch {note.batch_id}")
                     report.batched.append(Path(item.path).name)
-                self.state.save()
         return report

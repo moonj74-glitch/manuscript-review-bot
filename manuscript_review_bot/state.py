@@ -27,10 +27,11 @@ class Item:
 
 @dataclass
 class OpenBatch:
-    batch_id: str
+    batch_id: str  # "" from just before it is sent until the API's answer is saved
     reserved_usd: float
     custom_ids: dict[str, str] = field(default_factory=dict)  # custom_id -> path
     submitted: str = ""
+    sent_at: float = 0.0
 
 
 class State:

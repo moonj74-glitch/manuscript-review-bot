@@ -28,7 +28,7 @@ effort = 'high'
 max_output_tokens = 64000
 
 # If the model declines a request for a policy reason, let the API finish it
-# on its default fallback model instead of stopping.
+# on a second model instead of stopping (Opus 5.5 hands over to Opus 5).
 use_fallbacks = true
 
 # true: send the night's reviews as one Message Batch at half price. Results
