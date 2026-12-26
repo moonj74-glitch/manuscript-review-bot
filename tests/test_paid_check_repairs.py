@@ -181,3 +181,47 @@ def test_json_goes_through_an_old_windows_pipe(monkeypatch):
     cli._report(report, as_json=True)
     pipe.flush()
     assert json.loads(pipe.buffer.getvalue())["reviews"][0]["manuscript"] == "Łódź Mv1 - Story.docx"
+
+
+def test_another_file_of_the_same_name_that_cannot_be_opened_is_passed_over(cfg, home, books, monkeypatch):
+    from pathlib import Path
+    make_manuscript(books / "a", "TP Mv6 - X.docx")
+    ms = make_manuscript(books / "b", "TP Mv6 - X.docx")
+    real = Path.samefile
+
+    def samefile(self, other):
+        if self.parent.name == "a":
+            raise FileNotFoundError(2, "gone")
+        return real(self, other)
+    monkeypatch.setattr(Path, "samefile", samefile)
+    report = bot(cfg, home, None).run(dry_run=True, only_file=ms)
+    assert len(report.planned) == 1
+
+
+def test_a_manuscript_replaced_during_the_scan_does_not_stop_it(cfg, books, monkeypatch):
+    from pathlib import Path
+    old, new = (make_manuscript(books, f"TP Mv{n} - X.docx") for n in (6, 7))
+    real, seen = Path.stat, []
+
+    def stat(self, **k):
+        if self.name == new.name:
+            seen.append(1)
+            if len(seen) > 1:
+                raise FileNotFoundError(2, "gone")
+        return real(self, **k)
+    monkeypatch.setattr(Path, "stat", stat)
+    monkeypatch.setattr(Path, "exists", lambda self, **k: True)
+    assert scan(cfg) == [new]
+
+
+def test_an_answer_an_older_bot_delivered_is_not_delivered_again(cfg, home, books):
+    ms = make_manuscript(books, "TP Mv6 - X.docx")
+    cfg.use_batch = True
+    client = FakeClient()
+    bot(cfg, home, client).run()
+    state = State(home / "state.json")
+    state.items[str(ms)].status = DONE
+    state.save()
+    client.batch_store["msgbatch_1"]["ended"] = True
+    report = bot(cfg, home, client).run()
+    assert report.reviews == [] and report.spent_usd == 0 and State(home / "state.json").batches == []

@@ -140,9 +140,12 @@ def scan_name(cfg: Config, file: Path) -> Path:
     """The file under the exact name the nightly scan gives it, so it is one manuscript in the queue, however it was typed."""
     for folder in cfg.watch_folders:
         for path in _listed(cfg, folder):
-            if path.name.casefold() == file.name.casefold() and path.samefile(file):
-                return path
-    return Path(os.path.abspath(file))
+            try:
+                if path.name.casefold() == file.name.casefold() and path.samefile(file):
+                    return path
+            except OSError:
+                continue  # another file of that name that can't be opened is not this one
+    return file.absolute()
 
 
 def scan(cfg: Config, now: float | None = None) -> list[Path]:
@@ -150,6 +153,7 @@ def scan(cfg: Config, now: float | None = None) -> list[Path]:
     now = now or time.time()
     found: list[Path] = []
     young: set[Path] = set()
+    changed: dict[Path, float] = {}  # looked up once: Word may replace a file while the scan runs
     for folder in cfg.watch_folders:
         if not folder.exists():
             log.warning("Watch folder not found: %s", folder)
@@ -164,11 +168,11 @@ def scan(cfg: Config, now: float | None = None) -> list[Path]:
             if cfg.only_full_manuscripts and not parsed.is_manuscript:
                 continue
             try:
-                age_minutes = (now - path.stat().st_mtime) / 60
+                changed[path] = path.stat().st_mtime
             except OSError:
                 continue
             found.append(path)
-            if age_minutes < cfg.min_age_minutes:
+            if (now - changed[path]) / 60 < cfg.min_age_minutes:
                 young.add(path)
 
     if cfg.latest_version_only:
@@ -176,7 +180,7 @@ def scan(cfg: Config, now: float | None = None) -> list[Path]:
         for path in found:
             key = (str(path.parent).lower(), parse_name(path).code.lower())
             best = newest.get(key)
-            if best is None or _rank(path) > _rank(best):
+            if best is None or _rank(path, changed) > _rank(best, changed):
                 newest[key] = path
         found = list(newest.values())
 
@@ -185,11 +189,11 @@ def scan(cfg: Config, now: float | None = None) -> list[Path]:
         log.info("Waiting, changed in the last %d minutes: %s", cfg.min_age_minutes, path)
         found.remove(path)
 
-    return sorted(found, key=lambda p: p.stat().st_mtime, reverse=True)
+    return sorted(found, key=changed.get, reverse=True)
 
 
-def _rank(path: Path) -> tuple[int, float]:
-    return (parse_name(path).version, path.stat().st_mtime)
+def _rank(path: Path, changed: dict[Path, float]) -> tuple[int, float]:
+    return (parse_name(path).version, changed[path])
 
 
 # The bot reads its own variable, not ANTHROPIC_API_KEY. A system-wide
@@ -635,7 +639,7 @@ class Runner:
                 # collection carries on after the reviews it already delivered.
                 path = batch.custom_ids.pop(custom_id, None)
                 item = self.state.items.get(path) if path else None
-                if item is None:
+                if item is None or item.status == DONE:  # an earlier version left delivered answers on the list
                     continue
                 try:
                     if result is None:
