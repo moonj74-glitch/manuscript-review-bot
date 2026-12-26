@@ -33,7 +33,7 @@ def test_review_docx_layout(tmp_path):
     assert ("Heading 2", "Scope and how I read it") in paras
     assert ("Heading 3", "Must fix") in paras
     assert ("List Bullet", "Chapter 1: the date is wrong.") in paras
-    assert ("List Number", "First numbered fix") in paras
+    assert ("Normal", "1. First numbered fix") in paras
     bold = [r.text for p in d.paragraphs for r in p.runs if r.bold]
     assert "big" in bold
     assert not any(n.endswith(".partial.docx") for n in (p.name for p in tmp_path.iterdir()))
@@ -69,7 +69,7 @@ def test_review_round_trips_from_markdown_to_word(tmp_path):
         elif re.match(r"^[-*+]\s", line):
             expected.append(("List Bullet", re.sub(r"\*", "", line[2:])))
         elif re.match(r"^\d+[.)]\s", line):
-            expected.append(("List Number", re.sub(r"^\d+[.)]\s+", "", line)))
+            expected.append(("Normal", line))
         else:
             expected.append(("Normal", re.sub(r"\*", "", line)))
     out = tmp_path / "TP Mv1 REV Claude - Test.docx"

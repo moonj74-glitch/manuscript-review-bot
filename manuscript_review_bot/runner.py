@@ -136,6 +136,7 @@ def scan(cfg: Config, now: float | None = None) -> list[Path]:
     """Manuscripts in the watch folders that are ready for review."""
     now = now or time.time()
     found: list[Path] = []
+    young: set[Path] = set()
     for folder in cfg.watch_folders:
         if not folder.exists():
             log.warning("Watch folder not found: %s", folder)
@@ -154,10 +155,9 @@ def scan(cfg: Config, now: float | None = None) -> list[Path]:
                 age_minutes = (now - path.stat().st_mtime) / 60
             except OSError:
                 continue
-            if age_minutes < cfg.min_age_minutes:
-                log.info("Waiting, changed in the last %d minutes: %s", cfg.min_age_minutes, path)
-                continue
             found.append(path)
+            if age_minutes < cfg.min_age_minutes:
+                young.add(path)
 
     if cfg.latest_version_only:
         newest: dict[tuple[str, str], Path] = {}
@@ -167,6 +167,11 @@ def scan(cfg: Config, now: float | None = None) -> list[Path]:
             if best is None or _rank(path) > _rank(best):
                 newest[key] = path
         found = list(newest.values())
+
+    # After the newest is chosen: an older version is not reviewed while a newer one is still being saved.
+    for path in [p for p in found if p in young]:
+        log.info("Waiting, changed in the last %d minutes: %s", cfg.min_age_minutes, path)
+        found.remove(path)
 
     return sorted(found, key=lambda p: p.stat().st_mtime, reverse=True)
 
@@ -212,7 +217,11 @@ class Runner:
         versions, hashes = protected_versions(self.cfg)
         for path in candidates:
             key = str(path)
-            digest = sha256(path)
+            try:
+                digest = sha256(path)
+            except OSError as e:  # locked, no permission, or only online: the others still get their review
+                report.failed.append(f"{path.name}: could not read the file ({e})")
+                continue
             parsed = parse_name(path)
             if not override_protected and ((parsed.code.casefold(), parsed.version) in versions or digest in hashes):
                 report.skipped.append(f"{path.name} (protected existing version)")
@@ -231,7 +240,7 @@ class Runner:
             if not force:
                 done_file = existing_review(self.cfg, path)
                 if done_file is not None:
-                    if item.status != SKIPPED:
+                    if item.status not in (SKIPPED, DONE):
                         self.state.set(item, SKIPPED, f"review already exists: {done_file.name}")
                         report.skipped.append(f"{path.name} (review already exists)")
                     continue
@@ -610,23 +619,28 @@ class Runner:
                 continue
             for custom_id, result, problem in api.batch_results(self.client, batch.batch_id,
                                                                 self.cfg.model):
-                path = batch.custom_ids.get(custom_id)
+                # Taken off the list here and saved together with its result, so an interrupted
+                # collection carries on after the reviews it already delivered.
+                path = batch.custom_ids.pop(custom_id, None)
                 item = self.state.items.get(path) if path else None
                 if item is None:
                     continue
-                if result is None:
-                    item.attempts += 1
-                    status = PENDING if item.attempts < self.cfg.max_attempts else FAILED
-                    self.state.set(item, status, f"batch {problem}")
-                    report.failed.append(f"{Path(path).name}: batch {problem}")
-                    continue
-                if self._receipt_for(item) is not None:
-                    # An earlier run collected this answer and logged its cost, then stopped before
-                    # recording it. Deliver what was kept; reading the batch again costs nothing and
-                    # must not log the cost twice or write a second copy.
-                    self._recover(item, report)
-                    continue
-                report.spent_usd += self._finish(item, result, batch=True, report=report)
+                try:
+                    if result is None:
+                        item.attempts += 1
+                        status = PENDING if item.attempts < self.cfg.max_attempts else FAILED
+                        self.state.set(item, status, f"batch {problem}")
+                        report.failed.append(f"{Path(path).name}: batch {problem}")
+                    elif self._receipt_for(item) is not None:
+                        # An earlier run collected this answer and logged its cost, then stopped before
+                        # recording it. Deliver what was kept; reading the batch again costs nothing and
+                        # must not log the cost twice or write a second copy.
+                        self._recover(item, report)
+                    else:
+                        report.spent_usd += self._finish(item, result, batch=True, report=report)
+                except BaseException:
+                    batch.custom_ids[custom_id] = path
+                    raise
             # Anything the batch never answered goes back in line.
             for path in batch.custom_ids.values():
                 item = self.state.items.get(path)
@@ -666,7 +680,7 @@ class Runner:
             if not only_file.exists():
                 report.stopped_because = f"file not found: {only_file}"
                 return report
-            candidates = [only_file]
+            candidates = [Path(os.path.abspath(only_file))]  # the same name the nightly scan gives it
         else:
             candidates = scan(cfg)
         pending = self.queue(candidates, force=force or only_file is not None, report=report,

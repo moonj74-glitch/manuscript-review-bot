@@ -98,8 +98,12 @@ def load_config(path: Path | None = None) -> Config:
         raise ConfigError(
             f"No settings file at {path}. Run 'py -m manuscript_review_bot init' first."
         )
-    with open(path, "rb") as f:
-        raw = tomllib.load(f)
+    try:
+        with open(path, "rb") as f:
+            raw = tomllib.load(f)
+    except ValueError as e:
+        raise ConfigError(f"The settings file {path} can't be read: {e}. "
+                          "Put Windows paths in single quotes, like 'C:\\Books'.") from e
 
     cfg = Config()
     cfg.watch_folders = [Path(p).expanduser() for p in raw.get("watch_folders", [])]

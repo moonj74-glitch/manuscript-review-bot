@@ -1,0 +1,143 @@
+"""The nine faults a full code check found on 2026-12-26. Made-up manuscripts and a fake client only."""
+import io
+import json
+import sys
+
+import docx
+import pytest
+
+from manuscript_review_bot import cli
+from manuscript_review_bot.config import ConfigError, load_config
+from manuscript_review_bot.runner import Runner, RunReport, scan
+from manuscript_review_bot.state import DONE, RunLock, State
+from manuscript_review_bot.writer import build_review_docx
+
+from conftest import FakeClient, make_manuscript
+
+
+def bot(cfg, home, client):
+    return Runner(cfg, home, client_factory=lambda: client)
+
+
+def costs(home):
+    return [json.loads(line) for line in (home / "usage.jsonl").read_text("utf-8").splitlines()]
+
+
+def test_one_unreadable_manuscript_does_not_stop_the_others(cfg, home, books):
+    good = make_manuscript(books / "a", "AA Mv1 - Book A.docx")
+    bad = books / "b" / "TP Mv1 - X.docx"
+    bad.mkdir(parents=True)  # reading it raises OSError, as a locked file does
+    import os
+    os.utime(bad, (1, 1))
+    report = bot(cfg, home, None).run(dry_run=True)
+    assert len(report.planned) == 1 and good.name in report.planned[0]
+    assert len(report.failed) == 1 and bad.name in report.failed[0]
+
+
+def test_a_lock_file_left_by_a_crash_does_not_block(home):
+    home.mkdir()
+    (home / "run.lock").write_text("4242")
+    lock, other = RunLock(home / "run.lock"), RunLock(home / "run.lock")
+    assert lock.acquire() and not other.acquire()
+    lock.release()
+    assert other.acquire()
+    other.release()
+
+
+def test_an_interrupted_batch_collection_carries_on_where_it_stopped(cfg, home, books):
+    for code in "AA", "BB", "CC":
+        make_manuscript(books / code, f"{code} Mv1 - Book.docx")
+    cfg.use_batch = True
+    client = FakeClient()
+    bot(cfg, home, client).run()
+    client.batch_store["msgbatch_1"]["ended"] = True
+    whole = client.messages.batches.results
+    stop = [True]
+
+    def cut_short(bid):
+        for n, result in enumerate(whole(bid)):
+            if n == 2 and stop:
+                stop.clear()
+                raise ConnectionError("the download broke off")
+            yield result
+    client.messages.batches.results = cut_short
+    with pytest.raises(ConnectionError):
+        bot(cfg, home, client).run()
+    assert len(costs(home)) == 2
+    report = bot(cfg, home, client).run()
+    assert len(report.written) == 1 and len(costs(home)) == 3
+    assert not list(books.rglob("*Round 2*")) and State(home / "state.json").batches == []
+
+
+def test_a_review_that_could_not_be_finished_stays_on_the_batch_list(cfg, home, books, monkeypatch):
+    make_manuscript(books, "AA Mv1 - Book.docx")
+    cfg.use_batch = True
+    client = FakeClient()
+    bot(cfg, home, client).run()
+    client.batch_store["msgbatch_1"]["ended"] = True
+    runner = bot(cfg, home, client)
+
+    def broken(*_a, **_k):
+        raise RuntimeError("stopped")
+    monkeypatch.setattr(runner, "_finish", broken)
+    with pytest.raises(RuntimeError):
+        runner.run()
+    assert len(runner.state.batches[0].custom_ids) == 1
+    assert len(bot(cfg, home, client).run().written) == 1
+
+
+def test_a_file_named_without_its_folder_is_the_same_file(cfg, home, books, monkeypatch):
+    from pathlib import Path
+    ms = make_manuscript(books, "TP Mv6 - X.docx")
+    cfg.use_batch = True
+    client = FakeClient()
+    monkeypatch.chdir(books)
+    bot(cfg, home, client).run(only_file=Path(ms.name))
+    bot(cfg, home, client).run()
+    assert [kind for kind, _ in client.calls].count("batch_create") == 1
+    assert list(State(home / "state.json").items) == [str(ms)]
+
+
+def test_a_finished_review_stays_finished_when_its_file_is_moved(cfg, home, books):
+    make_manuscript(books, "TP Mv6 - X.docx")
+    client = FakeClient()
+    review = bot(cfg, home, client).run().reviews[0]["review"]
+    assert bot(cfg, home, client).run().written == []
+    from pathlib import Path
+    Path(review).unlink()
+    before = len(client.calls)
+    assert bot(cfg, home, client).run().written == [] and len(client.calls) == before
+    assert [i.status for i in State(home / "state.json").items.values()] == [DONE]
+
+
+def test_an_older_version_waits_while_a_newer_one_is_being_saved(cfg, books):
+    old = make_manuscript(books, "TP Mv6 - X.docx")
+    new = make_manuscript(books, "TP Mv7 - X.docx", age_minutes=5)
+    assert scan(cfg) == []
+    cfg.latest_version_only = False
+    assert scan(cfg) == [old]
+    cfg.latest_version_only, cfg.min_age_minutes = True, 1
+    assert scan(cfg) == [new]
+
+
+def test_a_windows_path_in_double_quotes_is_explained(tmp_path):
+    settings = tmp_path / "config.toml"
+    settings.write_text('watch_folders = ["C:\\Users\\Someone\\Books"]', "utf-8")
+    with pytest.raises(ConfigError, match="single quotes"):
+        load_config(settings)
+
+
+def test_every_numbered_list_keeps_its_own_numbers(tmp_path):
+    out = tmp_path / "TP Mv1 REV Claude - X.docx"
+    build_review_docx("1. a\n2. b\n\n## Next\n\n1. c", out, title="T", reviewer="R", manuscript_name="m", model="m")
+    assert [p.text for p in docx.Document(str(out)).paragraphs][-4:] == ["1. a", "2. b", "Next", "1. c"]
+
+
+def test_json_goes_through_an_old_windows_pipe(monkeypatch):
+    pipe = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+    monkeypatch.setattr(sys, "stdout", pipe)
+    report = RunReport()
+    report.reviews.append({"manuscript": "Łódź Mv1 - Story.docx"})
+    cli._report(report, as_json=True)
+    pipe.flush()
+    assert json.loads(pipe.buffer.getvalue())["reviews"][0]["manuscript"] == "Łódź Mv1 - Story.docx"

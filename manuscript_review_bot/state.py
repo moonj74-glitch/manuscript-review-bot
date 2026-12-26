@@ -74,31 +74,38 @@ class State:
 
 
 class RunLock:
-    """Stops two copies of the bot from reviewing at the same time."""
-
-    STALE_SECONDS = 12 * 3600
+    """Stops two copies of the bot from reviewing at the same time. Windows holds the lock, not the
+    file's existence, so a crash or a reboot lets go of it at once."""
 
     def __init__(self, path: Path):
         self.path = path
-        self.held = False
+        self.held = None  # the open file while this copy has the lock
 
     def acquire(self) -> bool:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        if self.path.exists() and time.time() - self.path.stat().st_mtime > self.STALE_SECONDS:
-            self.path.unlink(missing_ok=True)
+        handle = open(self.path, "ab")
         try:
-            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
+            if os.name == "nt":
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            handle.close()
             return False
-        os.write(fd, str(os.getpid()).encode())
-        os.close(fd)
-        self.held = True
+        self.held = handle
         return True
 
     def release(self) -> None:
         if self.held:
-            self.path.unlink(missing_ok=True)
-            self.held = False
+            if os.name == "nt":
+                import msvcrt
+                self.held.seek(0)
+                msvcrt.locking(self.held.fileno(), msvcrt.LK_UNLCK, 1)
+            self.held.close()  # the empty file stays; removing it could take it from the next copy
+            self.held = None
 
     def __enter__(self):
         return self

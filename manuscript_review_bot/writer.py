@@ -105,7 +105,7 @@ def build_review_docx(review_text: str, out_path: Path, title: str, reviewer: st
             _add_runs(document.add_paragraph(style="List Bullet"), bullet.group(1))
         elif numbered:
             flush()
-            _add_runs(document.add_paragraph(style="List Number"), numbered.group(1))
+            _add_runs(document.add_paragraph(), stripped)  # Word would carry one list's numbers on into the next
         elif stripped.startswith(">"):
             flush()
             p = document.add_paragraph()

@@ -55,7 +55,7 @@ def _report(report, as_json: bool = False) -> int:
             print(line)
         log.info(line)
     if as_json:
-        print(json.dumps(report.as_dict(), indent=2, ensure_ascii=False))
+        print(json.dumps(report.as_dict(), indent=2))
     return 0
 
 

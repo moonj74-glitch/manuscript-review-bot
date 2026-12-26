@@ -40,4 +40,5 @@ def test_cli_run_without_key_gives_a_plain_message(home, books, capsys):
     capsys.readouterr()
     assert cli.main(["run"]) == 2
     assert "BACKGROUND_ANTHROPIC_API_KEY is not set" in capsys.readouterr().out
-    assert not (home / "run.lock").exists()
+    from manuscript_review_bot.state import RunLock
+    assert RunLock(home / "run.lock").acquire()  # it let go
