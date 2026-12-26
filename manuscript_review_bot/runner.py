@@ -132,6 +132,19 @@ def free_review_path(cfg: Config, manuscript: Path, *, folder: Path | None = Non
     return path
 
 
+def _listed(cfg: Config, folder: Path):
+    return folder.glob("**/*.docx" if cfg.recursive else "*.docx")
+
+
+def scan_name(cfg: Config, file: Path) -> Path:
+    """The file under the exact name the nightly scan gives it, so it is one manuscript in the queue, however it was typed."""
+    for folder in cfg.watch_folders:
+        for path in _listed(cfg, folder):
+            if path.name.casefold() == file.name.casefold() and path.samefile(file):
+                return path
+    return Path(os.path.abspath(file))
+
+
 def scan(cfg: Config, now: float | None = None) -> list[Path]:
     """Manuscripts in the watch folders that are ready for review."""
     now = now or time.time()
@@ -141,8 +154,7 @@ def scan(cfg: Config, now: float | None = None) -> list[Path]:
         if not folder.exists():
             log.warning("Watch folder not found: %s", folder)
             continue
-        pattern = "**/*.docx" if cfg.recursive else "*.docx"
-        for path in folder.glob(pattern):
+        for path in _listed(cfg, folder):
             name = path.name
             if name.startswith("~$") or name.startswith(".") or ".partial." in name:
                 continue
@@ -244,7 +256,7 @@ class Runner:
                         self.state.set(item, SKIPPED, f"review already exists: {done_file.name}")
                         report.skipped.append(f"{path.name} (review already exists)")
                     continue
-                if item.status == DONE:
+                if item.status == DONE or (item.status == SKIPPED and item.review_path):  # older queue files call it skipped
                     continue
                 if item.status == FAILED and item.attempts >= self.cfg.max_attempts:
                     continue
@@ -680,7 +692,7 @@ class Runner:
             if not only_file.exists():
                 report.stopped_because = f"file not found: {only_file}"
                 return report
-            candidates = [Path(os.path.abspath(only_file))]  # the same name the nightly scan gives it
+            candidates = [scan_name(cfg, only_file)]
         else:
             candidates = scan(cfg)
         pending = self.queue(candidates, force=force or only_file is not None, report=report,

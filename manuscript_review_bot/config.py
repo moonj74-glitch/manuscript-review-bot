@@ -105,6 +105,11 @@ def load_config(path: Path | None = None) -> Config:
         raise ConfigError(f"The settings file {path} can't be read: {e}. "
                           "Put Windows paths in single quotes, like 'C:\\Books'.") from e
 
+    paths = [*raw.get("watch_folders", []), *(raw.get(k, "") for k in ("output_dir", "prompt_file", "protected_versions_file"))]
+    if odd := [p for p in paths if any(ord(c) < 32 for c in str(p))]:  # "D:\\new" in double quotes holds a line break
+        raise ConfigError(f"The settings file {path} has a path that can't be right: {odd[0]!r}. "
+                          "Put Windows paths in single quotes, like 'C:\\Books'.")
+
     cfg = Config()
     cfg.watch_folders = [Path(p).expanduser() for p in raw.get("watch_folders", [])]
     out = raw.get("output_dir", "")

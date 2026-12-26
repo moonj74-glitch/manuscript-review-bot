@@ -9,7 +9,7 @@ import pytest
 from manuscript_review_bot import cli
 from manuscript_review_bot.config import ConfigError, load_config
 from manuscript_review_bot.runner import Runner, RunReport, scan
-from manuscript_review_bot.state import DONE, RunLock, State
+from manuscript_review_bot.state import DONE, SKIPPED, RunLock, State
 from manuscript_review_bot.writer import build_review_docx
 
 from conftest import FakeClient, make_manuscript
@@ -110,6 +110,36 @@ def test_a_finished_review_stays_finished_when_its_file_is_moved(cfg, home, book
     assert [i.status for i in State(home / "state.json").items.values()] == [DONE]
 
 
+def test_a_review_an_older_bot_marked_skipped_is_not_paid_for_again(cfg, home, books):
+    from pathlib import Path
+    make_manuscript(books, "TP Mv6 - X.docx")
+    client = FakeClient()
+    Path(bot(cfg, home, client).run().reviews[0]["review"]).unlink()
+    state = State(home / "state.json")
+    [item] = state.items.values()
+    item.status = SKIPPED
+    state.save()
+    before = len(client.calls)
+    assert bot(cfg, home, client).run().written == [] and len(client.calls) == before
+
+
+@pytest.mark.parametrize("typed, watched", [("Books/tp mv6 - x.docx", None), ("Books/TP Mv6 - X.docx", "Books")], ids=["letter case", "short folder"])
+def test_a_file_typed_another_way_is_the_same_file(cfg, home, books, monkeypatch, typed, watched):
+    from pathlib import Path
+    ms = make_manuscript(books, "TP Mv6 - X.docx")
+    monkeypatch.chdir(books.parent)
+    typed = Path(typed.replace("Books", books.name))
+    if not typed.exists():
+        pytest.skip("this disk tells capital letters apart")
+    if watched:
+        cfg.watch_folders = [Path(books.name)]
+    cfg.use_batch = True
+    client = FakeClient()
+    bot(cfg, home, client).run(only_file=typed)
+    bot(cfg, home, client).run()
+    assert [kind for kind, _ in client.calls].count("batch_create") == 1 and len(State(home / "state.json").items) == 1
+
+
 def test_an_older_version_waits_while_a_newer_one_is_being_saved(cfg, books):
     old = make_manuscript(books, "TP Mv6 - X.docx")
     new = make_manuscript(books, "TP Mv7 - X.docx", age_minutes=5)
@@ -120,9 +150,10 @@ def test_an_older_version_waits_while_a_newer_one_is_being_saved(cfg, books):
     assert scan(cfg) == [new]
 
 
-def test_a_windows_path_in_double_quotes_is_explained(tmp_path):
+@pytest.mark.parametrize("line", ['watch_folders = ["C:\\Users\\Someone\\Books"]', 'watch_folders = ["D:\\books\\new"]', 'output_dir = "C:\\temp\\reviews"'])
+def test_a_windows_path_in_double_quotes_is_explained(tmp_path, line):
     settings = tmp_path / "config.toml"
-    settings.write_text('watch_folders = ["C:\\Users\\Someone\\Books"]', "utf-8")
+    settings.write_text(line, "utf-8")
     with pytest.raises(ConfigError, match="single quotes"):
         load_config(settings)
 
@@ -131,6 +162,15 @@ def test_every_numbered_list_keeps_its_own_numbers(tmp_path):
     out = tmp_path / "TP Mv1 REV Claude - X.docx"
     build_review_docx("1. a\n2. b\n\n## Next\n\n1. c", out, title="T", reviewer="R", manuscript_name="m", model="m")
     assert [p.text for p in docx.Document(str(out)).paragraphs][-4:] == ["1. a", "2. b", "Next", "1. c"]
+
+
+def test_the_plain_report_goes_through_an_old_windows_pipe(home, monkeypatch):
+    pipe = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+    monkeypatch.setattr(sys, "stdout", pipe)
+    monkeypatch.setattr(cli, "cmd_usage", lambda args, home: print("Łódź Mv1 - Story.docx") or 0)
+    assert cli.main(["usage"]) == 0
+    pipe.flush()
+    assert b"\\u0141\xf3d\\u017a Mv1 - Story.docx" in pipe.buffer.getvalue()
 
 
 def test_json_goes_through_an_old_windows_pipe(monkeypatch):
