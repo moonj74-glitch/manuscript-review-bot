@@ -225,3 +225,15 @@ def test_an_answer_an_older_bot_delivered_is_not_delivered_again(cfg, home, book
     client.batch_store["msgbatch_1"]["ended"] = True
     report = bot(cfg, home, client).run()
     assert report.reviews == [] and report.spent_usd == 0 and State(home / "state.json").batches == []
+
+
+def test_a_manuscript_outside_the_folders_is_one_entry_from_any_folder(cfg, tmp_path, monkeypatch):
+    from manuscript_review_bot.runner import scan_name
+    from pathlib import Path
+    ms = make_manuscript(tmp_path / "elsewhere", "TP Mv9 - X.docx")
+    names = set()
+    for sub in ("one", "one/two"):
+        (tmp_path / "elsewhere" / sub).mkdir(exist_ok=True)
+        monkeypatch.chdir(tmp_path / "elsewhere" / sub)
+        names.add(str(scan_name(cfg, Path("../" * (sub.count("/") + 1)) / ms.name)))
+    assert names == {str(ms)}

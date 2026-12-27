@@ -145,7 +145,8 @@ def scan_name(cfg: Config, file: Path) -> Path:
                     return path
             except OSError:
                 continue  # another file of that name that can't be opened is not this one
-    return file.absolute()
+    full = file.absolute()  # the folder without "..", so it is one entry; the name as it is (Windows would cut a last dot)
+    return Path(os.path.normpath(full.parent)) / full.name
 
 
 def scan(cfg: Config, now: float | None = None) -> list[Path]:
