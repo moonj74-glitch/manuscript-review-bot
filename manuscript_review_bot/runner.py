@@ -149,12 +149,21 @@ def scan_name(cfg: Config, file: Path) -> Path:
     return Path(os.path.normpath(full.parent)) / full.name
 
 
+def _file_identity(path: Path, st: os.stat_result) -> tuple:
+    """Which physical file this is: the volume and file number (NTFS file index on Windows),
+    or, where the disk gives no file number, the fully resolved path."""
+    if st.st_ino:
+        return ("file", st.st_dev, st.st_ino)
+    return ("path", os.path.normcase(str(path.resolve())))
+
+
 def scan(cfg: Config, now: float | None = None) -> list[Path]:
     """Manuscripts in the watch folders that are ready for review."""
     now = now or time.time()
     found: list[Path] = []
     young: set[Path] = set()
     changed: dict[Path, float] = {}  # looked up once: Word may replace a file while the scan runs
+    seen: set = set()  # one physical file is one manuscript, however many folders or spellings reach it
     for folder in cfg.watch_folders:
         if not folder.exists():
             log.warning("Watch folder not found: %s", folder)
@@ -169,9 +178,14 @@ def scan(cfg: Config, now: float | None = None) -> list[Path]:
             if cfg.only_full_manuscripts and not parsed.is_manuscript:
                 continue
             try:
-                changed[path] = path.stat().st_mtime
+                st = path.stat()
+                identity = _file_identity(path, st)
             except OSError:
                 continue
+            if identity in seen:  # the same file through another watch folder or spelling
+                continue
+            seen.add(identity)
+            changed[path] = st.st_mtime
             found.append(path)
             if (now - changed[path]) / 60 < cfg.min_age_minutes:
                 young.add(path)
