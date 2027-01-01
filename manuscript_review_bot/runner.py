@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -266,7 +267,10 @@ class Runner:
                 self.state.items[key] = item
             if item.status == BATCHED:
                 continue
-            if item.status not in (DONE, INCOMPLETE) and self._receipt_for(item) is not None:
+            kept = self._receipt_for(item)
+            if kept is not None and item.status in (DONE, INCOMPLETE):
+                item.answers[self._answer_id(kept[1])] = "settled"  # delivered; only its receipt could not be removed
+            elif kept is not None:
                 # Paid for by an earlier run that could not finish recording it: deliver, don't resend.
                 item.status = PENDING
                 pending.append(item)
@@ -410,9 +414,15 @@ class Runner:
             return None
         if data.get("path") != item.path or data.get("sha256") != item.sha256:
             return None
+        if item.answers.get(self._answer_id(data)) == "settled":
+            return None
         return path, data
 
-    def _settle(self, receipt: Path | None) -> None:
+    @staticmethod
+    def _answer_id(data: dict) -> str:
+        return data.get("id") or data.get("answered_at") or ""  # receipts of earlier versions have no id
+
+    def _settle(self, receipt: Path | None, item: Item, data: dict) -> None:
         """The queue file now records the outcome, so the receipt is no longer needed."""
         if receipt is None:
             return
@@ -422,6 +432,8 @@ class Runner:
             pass
         except OSError as e:
             log.warning("Could not remove the settled receipt %s: %s", receipt, e)
+            item.answers[self._answer_id(data)] = "settled"
+            self.state.save()
 
     def _record_paid(self, name: str, data: dict) -> float:
         """Write the ledger line for a paid answer and note it in the receipt data."""
@@ -465,7 +477,7 @@ class Runner:
             # The receipt is written first, before the ledger line, so a crash between the two
             # still leaves a record that this answer was paid for. A restart then delivers it
             # and writes the missing ledger line instead of paying again.
-            receipt_data = {"path": item.path, "sha256": item.sha256,
+            receipt_data = {"id": uuid.uuid4().hex, "path": item.path, "sha256": item.sha256,
                             "answered_at": datetime.now().isoformat(timespec="seconds"),
                             "paid_at": None, "cost_usd": None, "ledger_recorded": False,
                             "batch": batch, "model": result.model,
@@ -496,14 +508,16 @@ class Runner:
                 self._write_receipt(receipt, receipt_data)
             cost, charged_now = float(receipt_data.get("cost_usd") or 0.0), 0.0
         outputs = receipt_data.setdefault("outputs", {})
-        item.cost_usd += cost
-        item.attempts += 1
+        if self._answer_id(receipt_data) not in item.answers:
+            item.cost_usd += cost
+            item.attempts += 1
+            item.answers[self._answer_id(receipt_data)] = "counted"
 
         if result.stop_reason == "refusal":
             reason = f"declined by the model ({result.refusal_category or 'no category given'})"
             item.attempts = max(item.attempts, self.cfg.max_attempts)  # retrying would only decline again
             self.state.set(item, FAILED, reason)
-            self._settle(receipt)
+            self._settle(receipt, item, receipt_data)
             report.failed.append(f"{manuscript.name}: {reason}")
             return charged_now
         note = CUT_OFF_NOTE if result.stop_reason == "max_tokens" else ""
@@ -515,7 +529,7 @@ class Runner:
             if note:
                 status, reason = INCOMPLETE, f"{CUT_OFF_REASON}; {reason}"
             self.state.set(item, status, reason)
-            self._settle(receipt)
+            self._settle(receipt, item, receipt_data)
             report.failed.append(f"{manuscript.name}: {reason}")
             return charged_now
 
@@ -595,7 +609,7 @@ class Runner:
                 item.review_path = str(md_path)
                 self.state.set(item, INCOMPLETE if note else DONE,
                                f"{CUT_OFF_REASON}; {why}" if note else why)
-                self._settle(receipt)
+                self._settle(receipt, item, receipt_data)
             else:
                 where = f"; the review text is kept in {receipt}" if receipt is not None else ""
                 why = f"paid for, but neither the Word file nor the text copy could be saved ({word_error}){where}"
@@ -609,7 +623,7 @@ class Runner:
                                "usd": round(cost, 6), "model": result.model, "cut_off": bool(note)})
         item.review_path = str(out_path)
         self.state.set(item, INCOMPLETE if note else DONE, CUT_OFF_REASON if note else "")
-        self._settle(receipt)
+        self._settle(receipt, item, receipt_data)
         report.written.append(f"{out_path}  (${cost:.2f})")
         log.info("Wrote %s for $%.2f", out_path, cost)
         return charged_now

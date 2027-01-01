@@ -191,9 +191,53 @@ def test_cut_off_that_could_not_be_saved_is_delivered_next_run(cfg, home, books,
         m.setattr(runner, "write_review_markdown", full)
         runner_with(cfg, home, FakeClient([fake_message(stop_reason="max_tokens")])).run()
     second = FakeClient()
+    cost = [(i.cost_usd, i.attempts) for i in State(home / "state.json").items.values()]
     report = runner_with(cfg, home, second).run()
-    assert second.calls == [] and report.reviews[0]["cut_off"] is True
-    assert [i.status for i in State(home / "state.json").items.values()] == ["incomplete"]
+    assert second.calls == [] and report.reviews[0]["cut_off"] is True and report.spent_usd == 0
+    items = State(home / "state.json").items.values()
+    assert [i.status for i in items] == ["incomplete"]
+    assert [(i.cost_usd, i.attempts) for i in items] == cost  # its cost was counted when it was paid
+
+
+@pytest.mark.parametrize("reason", ["max_tokens", "end_turn", "refusal"])
+def test_a_receipt_that_stays_is_not_taken_for_a_new_answer(cfg, home, books, monkeypatch, reason):
+    """Force asks for a new review. A receipt another program holds is an old answer: not delivered or counted again."""
+    make_manuscript(books, "AB Mv1 - Amber Bay.docx")
+    unlink = Path.unlink
+
+    def held(self, *args, **kwargs):
+        if "paid" in self.parts:
+            raise PermissionError("held by another program")
+        return unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", held)
+    runner_with(cfg, home, FakeClient([fake_message(stop_reason=reason)])).run()
+    once = next(iter(State(home / "state.json").items.values())).cost_usd
+    quiet = runner_with(cfg, home, FakeClient()).run()
+    assert quiet.recovered == [] and quiet.failed == []
+    client = FakeClient([fake_message(stop_reason=reason)])
+    forced = runner_with(cfg, home, client).run(force=True)
+    assert [c[0] for c in client.calls if c[0] != "count_tokens"] == ["beta_stream"] and forced.recovered == []
+    assert next(iter(State(home / "state.json").items.values())).cost_usd == pytest.approx(2 * once)
+    assert len((home / "usage.jsonl").read_text(encoding="utf-8").splitlines()) == 2
+    assert runner_with(cfg, home, FakeClient()).run(force=False).recovered == []
+
+
+def test_force_with_a_receipt_from_an_earlier_version(cfg, home, books, monkeypatch):
+    """A delivered review whose receipt stayed, saved before the queue remembered answers."""
+    make_manuscript(books, "AB Mv1 - Amber Bay.docx")
+    unlink = Path.unlink
+    with monkeypatch.context() as m:
+        m.setattr(Path, "unlink", lambda self, *a, **k: (_ for _ in ()).throw(PermissionError("held")) if "paid" in self.parts else unlink(self, *a, **k))
+        runner_with(cfg, home, FakeClient([fake_message()])).run()
+    for path, change in ((home / "state.json", lambda d: [i.pop("answers") for i in d["items"].values()]),
+                         (next((home / "paid").glob("*.json")), lambda d: d.pop("id"))):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        change(data)
+        path.write_text(json.dumps(data), encoding="utf-8")
+    client = FakeClient([fake_message()])
+    report = runner_with(cfg, home, client).run(force=True)
+    assert [c[0] for c in client.calls if c[0] != "count_tokens"] == ["beta_stream"] and report.recovered == []
 
 
 def test_api_trouble_leaves_item_queued_for_next_run(cfg, home, books):

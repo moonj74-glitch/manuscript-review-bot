@@ -24,6 +24,8 @@ class Item:
     review_path: str = ""
     cost_usd: float = 0.0
     updated: str = ""
+    # Paid answers by id: "counted" (in cost_usd) or "settled" (delivered too, but its receipt could not be removed).
+    answers: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
