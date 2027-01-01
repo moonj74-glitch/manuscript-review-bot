@@ -162,6 +162,40 @@ def test_legacy_cut_off_loads_as_incomplete(tmp_path):
     assert items["b"].status == "done"
 
 
+def test_cut_off_is_delivered_once_even_if_its_receipt_stays(cfg, home, books, monkeypatch):
+    make_manuscript(books, "AB Mv1 - Amber Bay.docx")
+    unlink = Path.unlink
+
+    def held(self, *args, **kwargs):
+        if "paid" in self.parts:
+            raise PermissionError("held by another program")
+        return unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", held)
+    runner_with(cfg, home, FakeClient([fake_message(stop_reason="max_tokens")])).run()
+    cost = [i.cost_usd for i in State(home / "state.json").items.values()]
+    again = runner_with(cfg, home, FakeClient()).run()
+    assert again.recovered == [] and again.reviews == []
+    assert [i.cost_usd for i in State(home / "state.json").items.values()] == cost
+
+
+def test_cut_off_that_could_not_be_saved_is_delivered_next_run(cfg, home, books, monkeypatch):
+    from manuscript_review_bot import runner
+
+    def full(*args, **kwargs):
+        raise OSError("disk full")
+
+    make_manuscript(books, "AB Mv1 - Amber Bay.docx")
+    with monkeypatch.context() as m:
+        m.setattr(runner, "build_review_docx", full)
+        m.setattr(runner, "write_review_markdown", full)
+        runner_with(cfg, home, FakeClient([fake_message(stop_reason="max_tokens")])).run()
+    second = FakeClient()
+    report = runner_with(cfg, home, second).run()
+    assert second.calls == [] and report.reviews[0]["cut_off"] is True
+    assert [i.status for i in State(home / "state.json").items.values()] == ["incomplete"]
+
+
 def test_api_trouble_leaves_item_queued_for_next_run(cfg, home, books):
     make_manuscript(books, "TP Mv6 - The Third Presence.docx")
     client = FakeClient()

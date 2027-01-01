@@ -266,7 +266,7 @@ class Runner:
                 self.state.items[key] = item
             if item.status == BATCHED:
                 continue
-            if item.status != DONE and self._receipt_for(item) is not None:
+            if item.status not in (DONE, INCOMPLETE) and self._receipt_for(item) is not None:
                 # Paid for by an earlier run that could not finish recording it: deliver, don't resend.
                 item.status = PENDING
                 pending.append(item)
@@ -600,8 +600,7 @@ class Runner:
                 where = f"; the review text is kept in {receipt}" if receipt is not None else ""
                 why = f"paid for, but neither the Word file nor the text copy could be saved ({word_error}){where}"
                 item.attempts = max(item.attempts, self.cfg.max_attempts)  # never paid for again unasked
-                self.state.set(item, INCOMPLETE if note else FAILED,
-                               f"{CUT_OFF_REASON}; {why}" if note else why)
+                self.state.set(item, FAILED, why)
                 # The receipt stays: it holds the only copy, and the next run delivers it.
             report.failed.append(f"{manuscript.name}: {why}")
             return charged_now
