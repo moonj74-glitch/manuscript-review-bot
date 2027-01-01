@@ -179,7 +179,17 @@ def test_cut_off_is_delivered_once_even_if_its_receipt_stays(cfg, home, books, m
     assert [i.cost_usd for i in State(home / "state.json").items.values()] == cost
 
 
-def test_cut_off_that_could_not_be_saved_is_delivered_next_run(cfg, home, books, monkeypatch):
+def forget_answers(home):
+    """Make the queue file and the receipt look as they did before answers had an id."""
+    for path, change in ((home / "state.json", lambda d: [i.pop("answers") for i in d["items"].values()]),
+                         (next((home / "paid").glob("*.json")), lambda d: d.pop("id"))):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        change(data)
+        path.write_text(json.dumps(data), encoding="utf-8")
+
+
+@pytest.mark.parametrize("earlier_version", [False, True])
+def test_cut_off_that_could_not_be_saved_is_delivered_next_run(cfg, home, books, monkeypatch, earlier_version):
     from manuscript_review_bot import runner
 
     def full(*args, **kwargs):
@@ -190,6 +200,8 @@ def test_cut_off_that_could_not_be_saved_is_delivered_next_run(cfg, home, books,
         m.setattr(runner, "build_review_docx", full)
         m.setattr(runner, "write_review_markdown", full)
         runner_with(cfg, home, FakeClient([fake_message(stop_reason="max_tokens")])).run()
+    if earlier_version:
+        forget_answers(home)
     second = FakeClient()
     cost = [(i.cost_usd, i.attempts) for i in State(home / "state.json").items.values()]
     report = runner_with(cfg, home, second).run()
@@ -230,11 +242,7 @@ def test_force_with_a_receipt_from_an_earlier_version(cfg, home, books, monkeypa
     with monkeypatch.context() as m:
         m.setattr(Path, "unlink", lambda self, *a, **k: (_ for _ in ()).throw(PermissionError("held")) if "paid" in self.parts else unlink(self, *a, **k))
         runner_with(cfg, home, FakeClient([fake_message()])).run()
-    for path, change in ((home / "state.json", lambda d: [i.pop("answers") for i in d["items"].values()]),
-                         (next((home / "paid").glob("*.json")), lambda d: d.pop("id"))):
-        data = json.loads(path.read_text(encoding="utf-8"))
-        change(data)
-        path.write_text(json.dumps(data), encoding="utf-8")
+    forget_answers(home)
     client = FakeClient([fake_message()])
     report = runner_with(cfg, home, client).run(force=True)
     assert [c[0] for c in client.calls if c[0] != "count_tokens"] == ["beta_stream"] and report.recovered == []

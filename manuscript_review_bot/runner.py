@@ -29,6 +29,8 @@ CUT_OFF_NOTE = ("Note: this review reached the output length limit and stops ear
                 "Raise max_output_tokens in config.toml and run it again with --force "
                 "to get the full review.")
 
+NOT_SAVED = "paid for, but neither the Word file nor the text copy could be saved"
+
 
 @dataclass
 class RunReport:
@@ -508,7 +510,9 @@ class Runner:
                 self._write_receipt(receipt, receipt_data)
             cost, charged_now = float(receipt_data.get("cost_usd") or 0.0), 0.0
         outputs = receipt_data.setdefault("outputs", {})
-        if self._answer_id(receipt_data) not in item.answers:
+        # Earlier versions kept no id. Their failed save left this note, written after the cost was counted.
+        counted = "id" not in receipt_data and item.note.startswith(NOT_SAVED)
+        if self._answer_id(receipt_data) not in item.answers and not counted:
             item.cost_usd += cost
             item.attempts += 1
             item.answers[self._answer_id(receipt_data)] = "counted"
@@ -612,7 +616,7 @@ class Runner:
                 self._settle(receipt, item, receipt_data)
             else:
                 where = f"; the review text is kept in {receipt}" if receipt is not None else ""
-                why = f"paid for, but neither the Word file nor the text copy could be saved ({word_error}){where}"
+                why = f"{NOT_SAVED} ({word_error}){where}"
                 item.attempts = max(item.attempts, self.cfg.max_attempts)  # never paid for again unasked
                 self.state.set(item, FAILED, why)
                 # The receipt stays: it holds the only copy, and the next run delivers it.
