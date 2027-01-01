@@ -34,6 +34,11 @@ def as_it_reads(document) -> None:
     # A row deletion is a marker in the row properties, not a wrapper.
     for row in list(body.iter(qn("w:tr"))):
         if row.find(f"{W}trPr/{W}del") is not None:
+            below = next(row.itersiblings(qn("w:tr")), None)
+            starts = {cell.grid_offset for cell in row.tc_lst if cell.vMerge == "restart"}
+            for cell in below.tc_lst if below is not None else ():
+                if cell.vMerge == "continue" and cell.grid_offset in starts:
+                    cell.vMerge = "restart"  # its merged cell began in the deleted row
             row.getparent().remove(row)
     for gone in list(body.iter(qn("w:del"), qn("w:moveFrom"))):
         if gone.getparent() is not None:
