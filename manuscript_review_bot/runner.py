@@ -18,8 +18,8 @@ from .config import Config, ConfigError
 from .extract import extract_text, rough_token_estimate, word_count
 from .ledger import Budget, Ledger, cost_of, worst_case_cost
 from .naming import parse_name, review_filename, review_prefix
-from .state import (BATCHED, DONE, FAILED, PENDING, SKIPPED, WORKING, Item,
-                    OpenBatch, RunLock, State)
+from .state import (BATCHED, CUT_OFF_REASON, DONE, FAILED, INCOMPLETE, PENDING,
+                    SKIPPED, WORKING, Item, OpenBatch, RunLock, State)
 from .writer import build_review_docx, tidy, write_review_markdown
 
 log = logging.getLogger("mrb")
@@ -32,6 +32,7 @@ CUT_OFF_NOTE = ("Note: this review reached the output length limit and stops ear
 @dataclass
 class RunReport:
     written: list[str] = field(default_factory=list)
+    incomplete: list[str] = field(default_factory=list)
     failed: list[str] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
     planned: list[str] = field(default_factory=list)
@@ -45,12 +46,14 @@ class RunReport:
         return {
             "reviews": self.reviews, "batched": self.batched, "planned": self.planned,
             "failed": self.failed, "skipped": self.skipped, "recovered": self.recovered,
+            "incomplete": self.incomplete,
             "stopped_because": self.stopped_because, "spent_usd": round(self.spent_usd, 6),
         }
 
     def lines(self) -> list[str]:
         out = []
         for label, items in (("Reviews written", self.written),
+                             ("Incomplete reviews", self.incomplete),
                              ("Already paid for, delivered now (no new charge)", self.recovered),
                              ("Sent as a batch", self.batched),
                              ("Would review (dry run)", self.planned), ("Failed", self.failed),
@@ -269,6 +272,8 @@ class Runner:
                 pending.append(item)
                 continue
             if not force:
+                if item.status == INCOMPLETE:
+                    continue  # A missing or moved review is not permission to pay again.
                 done_file = existing_review(self.cfg, path)
                 if done_file is not None:
                     if item.status not in (SKIPPED, DONE):
@@ -501,11 +506,17 @@ class Runner:
             self._settle(receipt)
             report.failed.append(f"{manuscript.name}: {reason}")
             return charged_now
+        note = CUT_OFF_NOTE if result.stop_reason == "max_tokens" else ""
+        if note:
+            report.incomplete.append(f"{manuscript.name}: review stops early (output length limit)")
         if not result.text.strip():
-            self.state.set(item, PENDING if item.attempts < self.cfg.max_attempts else FAILED,
-                           "the answer had no review text")
+            status = PENDING if item.attempts < self.cfg.max_attempts else FAILED
+            reason = "the answer had no review text"
+            if note:
+                status, reason = INCOMPLETE, f"{CUT_OFF_REASON}; {reason}"
+            self.state.set(item, status, reason)
             self._settle(receipt)
-            report.failed.append(f"{manuscript.name}: the answer had no review text")
+            report.failed.append(f"{manuscript.name}: {reason}")
             return charged_now
 
         def note_outputs() -> None:
@@ -516,7 +527,6 @@ class Runner:
             p = outputs.get(kind)
             return Path(p) if p and Path(p).exists() else None
 
-        note = CUT_OFF_NOTE if result.stop_reason == "max_tokens" else ""
         folder = output_folder(self.cfg, manuscript)
         if not folder.exists():
             folder = self.home / "reviews"
@@ -583,13 +593,15 @@ class Runner:
                 why = (f"paid for, but the Word file could not be saved ({word_error}); "
                        f"the review text is kept in {md_path}")
                 item.review_path = str(md_path)
-                self.state.set(item, DONE, why)
+                self.state.set(item, INCOMPLETE if note else DONE,
+                               f"{CUT_OFF_REASON}; {why}" if note else why)
                 self._settle(receipt)
             else:
                 where = f"; the review text is kept in {receipt}" if receipt is not None else ""
                 why = f"paid for, but neither the Word file nor the text copy could be saved ({word_error}){where}"
                 item.attempts = max(item.attempts, self.cfg.max_attempts)  # never paid for again unasked
-                self.state.set(item, FAILED, why)
+                self.state.set(item, INCOMPLETE if note else FAILED,
+                               f"{CUT_OFF_REASON}; {why}" if note else why)
                 # The receipt stays: it holds the only copy, and the next run delivers it.
             report.failed.append(f"{manuscript.name}: {why}")
             return charged_now
@@ -597,7 +609,7 @@ class Runner:
                                "markdown": str(md_path) if md_path else "",
                                "usd": round(cost, 6), "model": result.model, "cut_off": bool(note)})
         item.review_path = str(out_path)
-        self.state.set(item, DONE, "cut off at the length limit" if note else "")
+        self.state.set(item, INCOMPLETE if note else DONE, CUT_OFF_REASON if note else "")
         self._settle(receipt)
         report.written.append(f"{out_path}  (${cost:.2f})")
         log.info("Wrote %s for $%.2f", out_path, cost)
@@ -654,7 +666,7 @@ class Runner:
                 # collection carries on after the reviews it already delivered.
                 path = batch.custom_ids.pop(custom_id, None)
                 item = self.state.items.get(path) if path else None
-                if item is None or item.status == DONE:  # an earlier version left delivered answers on the list
+                if item is None or item.status in (DONE, INCOMPLETE):  # already delivered
                     continue
                 try:
                     if result is None:

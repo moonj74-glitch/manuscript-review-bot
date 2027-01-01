@@ -120,6 +120,48 @@ def test_cut_off_review_is_saved_with_a_note(cfg, home, books):
     assert any("output length limit" in p.text for p in d.paragraphs)
 
 
+def test_cut_off_keeps_text_and_reports_incomplete(cfg, home, books):
+    ms = make_manuscript(books, "AB Mv1 - Amber Bay.docx")
+    text = "The gull in chapter two returns just before"
+    client = FakeClient([fake_message(text=text, stop_reason="max_tokens")])
+    report = runner_with(cfg, home, client).run()
+    entry = report.reviews[0]
+    assert entry["cut_off"] is True
+    assert any(text in p.text for p in docx.Document(entry["review"]).paragraphs)
+    assert text in Path(entry["markdown"]).read_text(encoding="utf-8")
+    assert json.loads((home / "state.json").read_text())["items"][str(ms)]["status"] == "incomplete"
+    assert any(ms.name in line and "review stops early" in line for line in report.lines())
+
+
+@pytest.mark.parametrize("text", ["A partial review", ""])
+def test_cut_off_needs_explicit_rerun(cfg, home, books, text):
+    ms = make_manuscript(books, "AB Mv1 - Amber Bay.docx")
+    first = FakeClient([fake_message(text=text, stop_reason="max_tokens")])
+    report = runner_with(cfg, home, first).run()
+    if text:
+        Path(report.reviews[0]["review"]).rename(home / "Moved review.docx")
+    second = FakeClient()
+    again = runner_with(cfg, home, second).run()
+    assert second.calls == [] and again.spent_usd == 0
+    assert State(home / "state.json").items[str(ms)].status == "incomplete"
+    runner_with(cfg, home, second).run(force=True)
+    assert [kind for kind, _ in second.calls] == ["count_tokens", "beta_stream"]
+    assert State(home / "state.json").items[str(ms)].status == "done"
+
+
+def test_legacy_cut_off_loads_as_incomplete(tmp_path):
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps({"items": {
+        "a": {"path": "a", "sha256": "abc", "status": "done", "cost_usd": 1.25,
+              "note": "cut off at the length limit", "review_path": "a.docx"},
+        "b": {"path": "b", "sha256": "def", "status": "done", "note": ""},
+    }}), encoding="utf-8")
+    items = State(path).items
+    assert items["a"].status == "incomplete"
+    assert items["a"].cost_usd == 1.25 and items["a"].review_path == "a.docx"
+    assert items["b"].status == "done"
+
+
 def test_api_trouble_leaves_item_queued_for_next_run(cfg, home, books):
     make_manuscript(books, "TP Mv6 - The Third Presence.docx")
     client = FakeClient()

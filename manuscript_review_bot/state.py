@@ -8,9 +8,10 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-PENDING, WORKING, BATCHED, DONE, FAILED, SKIPPED = (
-    "pending", "working", "batched", "done", "failed", "skipped",
+PENDING, WORKING, BATCHED, DONE, INCOMPLETE, FAILED, SKIPPED = (
+    "pending", "working", "batched", "done", "incomplete", "failed", "skipped",
 )
+CUT_OFF_REASON = "cut off at the length limit"
 
 
 @dataclass
@@ -51,6 +52,8 @@ class State:
         for item in self.items.values():
             if item.status == WORKING:
                 item.status = PENDING
+            elif item.status == DONE and item.note == CUT_OFF_REASON:
+                item.status = INCOMPLETE
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
