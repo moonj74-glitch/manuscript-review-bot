@@ -244,6 +244,7 @@ class Runner:
         self.home = home
         self.state = State(home / "state.json")
         self.ledger = Ledger(home / "usage.jsonl")
+        self._moved: dict[tuple[str, str], Path] = {}
         self.client_factory = client_factory
         self._client = None
 
@@ -286,6 +287,8 @@ class Runner:
                 continue
             identity = (path.name.casefold(), digest, modified)
             owner = owners.get(identity[:2] + (None,)) or owners.setdefault(identity, key)
+            if identity[:2] in self._moved and not Path(owner).exists():
+                owner = owners[identity] = key
             if not force and owner != key:
                 report.skipped.append(f"{path} (synced copy of {owner})")
                 continue
@@ -419,7 +422,7 @@ class Runner:
                 or not math.isfinite(note["usd"]) or note["usd"] <= 0):
             raise ReceiptError(f"Invalid earlier call record: {self._call_path}")
         item = self.state.items.get(note.get("path", "")) if isinstance(note, dict) else None
-        if item is not None and self._receipt_for(item) is not None:
+        if item is not None and self._receipt_for(item, exact=True) is not None:
             self._clear_call()  # the kept answer is delivered and logged from its receipt
             return
         self._count_call("an earlier run stopped during this review")
@@ -468,16 +471,28 @@ class Runner:
         except (OSError, ValueError) as e:
             raise ReceiptError(f"Cannot verify paid receipt {path}: {e}") from e
 
-    def _receipt_for(self, item: Item) -> tuple[Path, dict] | None:
+    def _receipt_for(self, item: Item, *, exact: bool = False) -> tuple[Path, dict] | None:
         for path in reversed(self._receipt_paths(item)):
             try:
                 data = self._read_receipt(path)
+                if data["path"] != item.path:
+                    raise ReceiptError(f"Paid receipt identity mismatch: {path}")
                 break
             except (FileNotFoundError, NotADirectoryError):
                 continue
         else:
-            return None
-        if data.get("path") != item.path or data.get("sha256") != item.sha256:
+            # A different path's answer may be delivered, but must never
+            # discharge a separate pending call or batch reservation.
+            if exact:
+                return None
+            path = self._moved.get((Path(item.path).name.casefold(), item.sha256))
+            if path is None or not path.exists():
+                return None
+            data = self._read_receipt(path)
+            original = Path(data["path"])
+            if original.exists() or original.name.casefold() != Path(item.path).name.casefold():
+                raise ReceiptError(f"Cannot verify moved manuscript for {path}")
+        if data["sha256"] != item.sha256:
             raise ReceiptError(f"Paid receipt identity mismatch: {path}")
         if item.answers.get(self._answer_id(data)) == "settled":
             return None
@@ -537,6 +552,7 @@ class Runner:
 
     def _reconcile_receipts(self) -> None:
         # Do not depend on a manuscript still being selected, present, or unchanged.
+        self._moved.clear()
         try:
             paths = [p for p in self.home.iterdir() if p.name.startswith("recovery-")]
             try:
@@ -545,12 +561,38 @@ class Runner:
                 pass
         except OSError as e:
             raise ReceiptError(f"Cannot verify paid receipts: {e}") from e
+        # A power cut can leave a complete, fsynced answer just before rename.
+        for tmp in paths.copy():
+            if tmp.suffix != ".tmp" or tmp.is_dir():
+                continue
+            data = self._read_receipt(tmp)
+            item = Item(path=data["path"], sha256=data["sha256"])
+            dest = tmp.with_suffix(".json")
+            choices = self._receipt_paths(item)
+            if dest not in choices or not data.get("id") or "text" not in data:
+                raise ReceiptError(f"Check unfinished paid receipt: {tmp}")
+            try:
+                published = next((p for p in choices if p.exists()), None)
+                if published is None:
+                    os.replace(tmp, dest)
+                    paths.append(dest)
+                else:
+                    saved = self._read_receipt(published)
+                    if any(saved.get(k) != data[k] for k in ("id", "text", "path", "sha256")):
+                        raise ReceiptError(f"Conflicting paid receipts: {tmp} and {published}")
+                    tmp.unlink()  # the identical answer is already durable
+            except OSError as exc:
+                raise ReceiptError(f"Cannot recover {tmp}: {exc}") from exc
         for path in paths:
             if path.suffix != ".json":
                 continue
             data = self._read_receipt(path)
             if not data.get("ledger_recorded", True):
                 self._log_kept(path, data)
+            original = Path(data["path"])
+            old = self.state.items.get(data["path"])
+            if not original.exists() and not (old and old.answers.get(self._answer_id(data)) == "settled"):
+                self._moved[original.name.casefold(), data["sha256"]] = path
 
     def _log_kept(self, receipt: Path, data: dict) -> None:
         name = Path(data["path"]).name
@@ -610,6 +652,8 @@ class Runner:
         except OSError:
             matches = False
         if not matches or self.state.items.get(item.path) is not item:
+            if not manuscript.exists():  # the scan after batch collection may find the new path now
+                self._moved[manuscript.name.casefold(), item.sha256] = receipt
             report.failed.append(f"{manuscript}: source changed or unavailable; answer kept in {receipt}")
             if self.state.items.get(item.path) is item:
                 item.status = PENDING
@@ -648,7 +692,10 @@ class Runner:
 
         def kept_file(kind: str) -> Path | None:
             p = outputs.get(kind)
-            return Path(p) if p and Path(p).exists() else None
+            fingerprint = outputs.get(kind + "_sha256")
+            if p and fingerprint and Path(p).exists() and sha256(Path(p)) == fingerprint:
+                return Path(p)
+            return None  # never certify a replacement; write a fresh, non-overwriting copy
 
         folder = output_folder(self.cfg, manuscript)
         if not folder.exists():
@@ -673,6 +720,7 @@ class Runner:
                     build_review_docx(result.text, out_path, title=title,
                                       reviewer=self.cfg.reviewer_name,
                                       manuscript_name=manuscript.name, model=result.model, note=note)
+                    outputs["word_sha256"] = sha256(out_path)
                 except FileExistsError:
                     # Another writer selected the same name. Keep its file and try the next round.
                     if not (out_path.is_symlink() or out_path.exists()):
@@ -697,6 +745,7 @@ class Runner:
             while True:
                 try:
                     write_review_markdown(markdown_text, md_path)
+                    outputs["text_sha256"] = sha256(md_path)
                 except FileExistsError:
                     # Preserve the existing copy even if it appeared after the Word file was saved.
                     if not (md_path.is_symlink() or md_path.exists()):
@@ -804,7 +853,7 @@ class Runner:
                         status = PENDING if item.attempts < self.cfg.max_attempts else FAILED
                         self.state.set(item, status, f"batch {problem}")
                         report.failed.append(f"{Path(path).name}: batch {problem}")
-                    elif self._receipt_for(item) is not None:
+                    elif self._receipt_for(item, exact=True) is not None:
                         # An earlier run collected this answer and logged its cost, then stopped before
                         # recording it. Deliver what was kept; reading the batch again costs nothing and
                         # must not log the cost twice or write a second copy.
@@ -833,6 +882,8 @@ class Runner:
         if dry_run:
             self.state.save = lambda: None
         try:
+            if not dry_run:
+                self.state.load()  # another launcher may have reserved money before we got the lock
             return self._run(report, dry_run, limit, force, only_file)
         except ReceiptError as e:
             report.stopped_because = str(e)

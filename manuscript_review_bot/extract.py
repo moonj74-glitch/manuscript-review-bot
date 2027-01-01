@@ -13,6 +13,15 @@ from docx.table import Table
 from docx.text.paragraph import Paragraph
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+M = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
+
+
+def _equation(node) -> str:
+    # Keep simple runs readable. Retain structure for fractions, powers, matrices,
+    # etc. rather than turning x squared into x2 or a/b into ab.
+    if all(child.tag == M + "r" for child in node):
+        return "".join(t.text or "" for t in node.iter(M + "t"))
+    return ET.tostring(node, encoding="unicode")
 
 
 def _heading_level(paragraph: Paragraph) -> int:
@@ -70,6 +79,14 @@ def as_it_reads(document) -> None:
         parent.remove(holder)
         for child in reversed([c for c in holder if c.tag not in settings]):
             parent.insert(at, child)
+    # python-docx ignores Office Math when collecting a paragraph's runs.
+    from docx.oxml import OxmlElement
+    for math in list(body.iter(M + "oMathPara", M + "oMath")):
+        if math.getparent().tag == M + "oMathPara":
+            continue
+        run = OxmlElement("w:r")
+        run.text = " ".join(_equation(eq) for eq in math.iter(M + "oMath"))
+        math.getparent().replace(math, run)
     for box in reversed(list(body.iter(qn("w:txbxContent")))):  # its paragraphs follow the one it is anchored in
         anchor = box.getparent()
         while anchor is not None and anchor.tag != qn("w:p"):
@@ -84,6 +101,9 @@ def _note_text(note) -> str:
 
     def walk(element) -> None:
         for child in element:
+            if child.tag == M + "oMath":
+                lines[-1:] = [(lines[-1] if lines else "") + _equation(child)]
+                continue
             name = child.tag.rsplit("}", 1)[-1]
             if name in ("moveFrom", "Fallback", "pPr"):
                 continue
