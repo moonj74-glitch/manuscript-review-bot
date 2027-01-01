@@ -41,20 +41,18 @@ def as_it_reads(document) -> None:
     # Keep the primary representation plus fallback boxes with no primary copy.
     mc = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
     for alt in reversed(list(body.iter(mc + "AlternateContent"))):
-        primary = alt.find(mc + "Choice")
-        fallback = alt.find(mc + "Fallback")
-        if primary is None:
-            primary, fallback = fallback, None
-        if primary is None:
+        choices = alt.findall(mc + "Choice") + alt.findall(mc + "Fallback")
+        if not choices:
             continue
-        if fallback is not None:
-            def box_text(box):
-                return "".join(t.text or "" for t in box.iter(qn("w:t")))
-
-            seen = {box_text(box) for box in primary.iter(qn("w:txbxContent"))}
-            for box in list(fallback.iter(qn("w:txbxContent"))):
-                if box_text(box) not in seen:
+        primary = choices[0]
+        seen = set()
+        for choice in choices:
+            boxes = list(choice.iter(qn("w:txbxContent")))
+            texts = ["".join(t.text or "" for t in box.iter(qn("w:t"))) for box in boxes]
+            for box, text in zip(boxes, texts):
+                if choice is not primary and text not in seen:
                     primary.append(box)
+            seen.update(texts)
         parent = alt.getparent()
         for child in list(primary):
             alt.addprevious(child)
@@ -103,7 +101,7 @@ def _notes(zf: zipfile.ZipFile, part: str, tag: str) -> list[str]:
     notes = []
     for note in root.iter(f"{W}{tag}"):
         note_id = note.get(f"{W}id", "")
-        if note_id in {"-1", "0"}:  # separator notes Word adds itself
+        if note.get(f"{W}type", "normal") != "normal":
             continue
         text = _note_text(note)
         if text:

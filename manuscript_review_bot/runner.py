@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import time
 import uuid
@@ -259,9 +260,18 @@ class Runner:
         in_flight = {(path, batch.hashes.get(cid)) for batch in self.state.batches
                      for cid, path in batch.custom_ids.items()}
         # Sync tools preserve timestamps. Independently saved books can have identical bytes.
-        owners = {(Path(i.path).name.casefold(), i.sha256, i.mtime_ns): i.path
-                  for i in self.state.items.values()
-                  if i.status in (DONE, INCOMPLETE, BATCHED) or i.answers}
+        owners = {}
+        for i in self.state.items.values():
+            if i.status not in (DONE, INCOMPLETE, BATCHED) and not i.answers and not i.review_path:
+                continue
+            original = Path(i.path)
+            if i.mtime_ns is None:  # Records from before sync detection.
+                try:
+                    if sha256(original) == i.sha256:
+                        i.mtime_ns = original.stat().st_mtime_ns
+                except OSError:
+                    pass
+            owners[original.name.casefold(), i.sha256, i.mtime_ns] = i.path
         for path in candidates:
             key = str(path)
             try:
@@ -275,15 +285,16 @@ class Runner:
                 report.skipped.append(f"{path.name} (protected existing version)")
                 continue
             identity = (path.name.casefold(), digest, modified)
-            if not force and owners.setdefault(identity, key) != key:
-                report.skipped.append(f"{path} (synced copy of {owners[identity]})")
+            owner = owners.get(identity[:2] + (None,)) or owners.setdefault(identity, key)
+            if not force and owner != key:
+                report.skipped.append(f"{path} (synced copy of {owner})")
                 continue
             item = self.state.items.get(key)
             if item is None or item.sha256 != digest:
                 item = Item(path=key, sha256=digest)
                 self.state.items[key] = item
             item.mtime_ns = modified
-            if (key, digest) in in_flight:
+            if (key, digest) in in_flight or (key, None) in in_flight:
                 item.status = BATCHED
                 continue
             if item.status == BATCHED:
@@ -325,6 +336,11 @@ class Runner:
         tag = hashlib.sha1(item.path.encode()).hexdigest()[:12]
         return self.home / "paid" / f"{item.sha256}-{tag}.json"
 
+    def _receipt_paths(self, item: Item) -> tuple[Path, Path]:
+        # The home directory already accepted the reservation. No second folder required.
+        primary = self._receipt_path(item)
+        return primary, self.home / f"recovery-{primary.name}"
+
     # ------------------------------------------------- calls in progress
     # A direct review is noted before it is sent, with the most it could cost. If the
     # program stops during the call (a crash, a power cut) or the call breaks off, that
@@ -335,17 +351,24 @@ class Runner:
         return self.home / "call-in-progress.json"
 
     def _note_call(self, item: Item, model: str, worst: float) -> None:
-        self._write_receipt(self._call_path, {
-            "path": item.path, "manuscript": Path(item.path).name, "model": model,
-            "usd": worst, "started_at": datetime.now().isoformat(timespec="seconds")})
+        note = {"path": item.path, "manuscript": Path(item.path).name, "model": model,
+                "usd": worst, "started_at": datetime.now().isoformat(timespec="seconds")}
+        if not self._write_receipt(self._call_path, note):
+            # If publication failed, never overwrite an uncertain temporary hold.
+            try:
+                with self._call_path.with_suffix(".tmp").open("x", encoding="utf-8") as f:
+                    json.dump(note, f)
+                    f.flush()
+                    os.fsync(f.fileno())
+            except OSError as e:
+                raise ReceiptError(f"Cannot reserve this review; nothing sent: {e}") from e
 
     def _clear_call(self) -> None:
-        try:
-            self._call_path.unlink()
-        except FileNotFoundError:
-            pass
-        except OSError as e:
-            log.warning("Could not remove %s: %s", self._call_path, e)
+        for path in (self._call_path, self._call_path.with_suffix(".tmp")):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as e:
+                log.warning("Could not remove %s: %s", path, e)
 
     def _count_call(self, why: str, held: tuple[str, str, float] | None = None) -> float:
         """Log the most the noted call could have cost, then forget it. Returns that amount.
@@ -382,12 +405,18 @@ class Runner:
     def _settle_earlier_call(self) -> None:
         """A review an earlier run was in the middle of: count it, unless its answer was kept."""
         try:
+            tmp = self._call_path.with_suffix(".tmp")
+            if tmp.exists():
+                if self._call_path.exists() or not tmp.is_file():
+                    raise ReceiptError(f"Check the unfinished call record: {tmp}")
+                os.replace(tmp, self._call_path)
             note = json.loads(self._call_path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return
         except (OSError, ValueError) as e:
             raise ReceiptError(f"Cannot verify earlier call {self._call_path}: {e}") from e
-        if not isinstance(note, dict) or not isinstance(note.get("usd"), (int, float)):
+        if (not isinstance(note, dict) or type(note.get("usd")) not in (int, float)
+                or not math.isfinite(note["usd"]) or note["usd"] <= 0):
             raise ReceiptError(f"Invalid earlier call record: {self._call_path}")
         item = self.state.items.get(note.get("path", "")) if isinstance(note, dict) else None
         if item is not None and self._receipt_for(item) is not None:
@@ -418,7 +447,10 @@ class Runner:
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            with tmp.open("w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp, path)
             return True
         except OSError as e:
@@ -431,16 +463,19 @@ class Runner:
             if not isinstance(data, dict) or not data.get("path") or not data.get("sha256"):
                 raise ValueError("missing receipt identity")
             return data
-        except FileNotFoundError:
+        except (FileNotFoundError, NotADirectoryError):
             raise
         except (OSError, ValueError) as e:
             raise ReceiptError(f"Cannot verify paid receipt {path}: {e}") from e
 
     def _receipt_for(self, item: Item) -> tuple[Path, dict] | None:
-        path = self._receipt_path(item)
-        try:
-            data = self._read_receipt(path)
-        except FileNotFoundError:
+        for path in reversed(self._receipt_paths(item)):
+            try:
+                data = self._read_receipt(path)
+                break
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+        else:
             return None
         if data.get("path") != item.path or data.get("sha256") != item.sha256:
             raise ReceiptError(f"Paid receipt identity mismatch: {path}")
@@ -452,10 +487,8 @@ class Runner:
     def _answer_id(data: dict) -> str:
         return data.get("id") or data.get("answered_at") or ""  # receipts of earlier versions have no id
 
-    def _settle(self, receipt: Path | None, item: Item, data: dict) -> None:
+    def _settle(self, receipt: Path, item: Item, data: dict) -> None:
         """The queue file now records the outcome, so the receipt is no longer needed."""
-        if receipt is None:
-            return
         try:
             receipt.unlink()
         except FileNotFoundError:
@@ -468,35 +501,48 @@ class Runner:
     def _record_paid(self, name: str, data: dict) -> float:
         """Write the ledger line for a paid answer and note it in the receipt data."""
         batch = bool(data.get("batch"))
-        entry = self.ledger.record(self.cfg, name, data.get("model", ""), data.get("usage", {}),
-                                   mode="batch" if batch else "direct",
-                                   outcome=data.get("stop_reason") or "unknown", batch=batch,
-                                   answer_id=data.get("id", ""))
+        usage = data.get("usage") or {}
+        mode = "batch" if batch else "direct"
+        model, answer_id = data.get("model", ""), data.get("id", "")
+        if any(part.get("input_tokens", 0) <= 0 or part.get("output_tokens", 0) <= 0
+               for part in usage.get("iterations") or [usage]):
+            hold = data.get("hold_usd")
+            if not hold:
+                raise ReceiptError(f"Missing usage and reserve for {name}; reconcile before spending")
+            amount = max(hold, cost_of(self.cfg, model, usage, batch=batch))
+            entry = self.ledger.record_unknown(name, model, amount, "missing usage", answer_id, mode)
+        else:
+            entry = self.ledger.record(self.cfg, name, model, usage, mode=mode,
+                                       outcome=data.get("stop_reason") or "unknown", batch=batch,
+                                       answer_id=answer_id)
         data.update(paid_at=entry.when, cost_usd=entry.cost_usd, ledger_recorded=True)
         return entry.cost_usd
 
-    def _already_logged(self, name: str, data: dict) -> bool:
-        """True when the ledger already has this answer's line (the receipt update was what failed)."""
+    def _logged_cost(self, name: str, data: dict) -> float | None:
+        """Reuse the original charge, including an unknown-cost reserve."""
         usage = data.get("usage", {}) or {}
         since = data.get("answered_at") or ""
         for row in self.ledger.entries():
-            if row.get("answer_id"):
-                if row["answer_id"] == data.get("id"):
-                    return True
+            if row.get("answer_id") or data.get("id"):
+                if row.get("answer_id") == data.get("id"):
+                    return row["cost_usd"]
                 continue
-            if (row.get("manuscript") == name and row.get("model") == data.get("model", "")
+            if (row.get("mode") == ("batch" if data.get("batch") else "direct")
+                    and row.get("manuscript") == name and row.get("model") == data.get("model", "")
                     and str(row.get("when", "")) >= since
                     and int(row.get("input_tokens", -1)) == int(usage.get("input_tokens", 0))
                     and int(row.get("output_tokens", -1)) == int(usage.get("output_tokens", 0))):
-                return True
-        return False
+                return row["cost_usd"]
+        return None
 
     def _reconcile_receipts(self) -> None:
         # Do not depend on a manuscript still being selected, present, or unchanged.
         try:
-            paths = list((self.home / "paid").iterdir())
-        except FileNotFoundError:
-            return
+            paths = [p for p in self.home.iterdir() if p.name.startswith("recovery-")]
+            try:
+                paths.extend((self.home / "paid").iterdir())
+            except (FileNotFoundError, NotADirectoryError):
+                pass
         except OSError as e:
             raise ReceiptError(f"Cannot verify paid receipts: {e}") from e
         for path in paths:
@@ -508,12 +554,11 @@ class Runner:
 
     def _log_kept(self, receipt: Path, data: dict) -> None:
         name = Path(data["path"]).name
-        if not self._already_logged(name, data):
+        recorded = self._logged_cost(name, data)
+        if recorded is None:
             self._record_paid(name, data)
         else:
-            data["ledger_recorded"] = True
-            data["cost_usd"] = round(cost_of(self.cfg, data.get("model", ""), data.get("usage", {}),
-                                             batch=bool(data.get("batch"))), 6)
+            data.update(ledger_recorded=True, cost_usd=recorded)
         self._write_receipt(receipt, data)
 
     def _recover(self, item: Item, report: RunReport) -> None:
@@ -529,7 +574,7 @@ class Runner:
 
     # ------------------------------------------------------------- finish
     def _finish(self, item: Item, result: api.ReviewResult, batch: bool,
-                report: RunReport, kept: tuple[Path, dict] | None = None) -> float:
+                report: RunReport, kept: tuple[Path, dict] | None = None, hold: float = 0.0) -> float:
         """Record a paid answer and deliver it. Returns what this call cost now
         (0 when delivering a review an earlier run already paid for)."""
         manuscript = Path(item.path)
@@ -540,19 +585,18 @@ class Runner:
             receipt_data = {"id": uuid.uuid4().hex, "path": item.path, "sha256": item.sha256,
                             "answered_at": datetime.now().isoformat(timespec="seconds"),
                             "paid_at": None, "cost_usd": None, "ledger_recorded": False,
-                            "batch": batch, "model": result.model,
+                            "batch": batch, "model": result.model, "hold_usd": hold,
                             "stop_reason": result.stop_reason, "refusal_category": result.refusal_category,
                             "usage": result.usage, "text": result.text, "outputs": {}}
-            receipt: Path | None = self._receipt_path(item)
-            if not self._write_receipt(receipt, receipt_data):
-                receipt = None
-            if receipt is not None:
+            for receipt in self._receipt_paths(item):
+                if self._write_receipt(receipt, receipt_data):
+                    break
+            else:
+                raise ReceiptError(f"Cannot store the paid answer for {manuscript}; reservation retained")
+            if not batch:
                 self._clear_call()  # the receipt now stands for this call
-            cost = self._record_paid(manuscript.name, receipt_data)
-            self._clear_call()
-            charged_now = cost
-            if receipt is not None:
-                self._write_receipt(receipt, receipt_data)
+            charged_now = cost = self._record_paid(manuscript.name, receipt_data)
+            self._write_receipt(receipt, receipt_data)
         else:
             receipt, receipt_data = kept
             if not receipt_data.get("ledger_recorded", True):
@@ -566,8 +610,6 @@ class Runner:
         except OSError:
             matches = False
         if not matches or self.state.items.get(item.path) is not item:
-            if receipt is None:
-                raise ReceiptError(f"Cannot preserve changed manuscript's answer: {manuscript}")
             report.failed.append(f"{manuscript}: source changed or unavailable; answer kept in {receipt}")
             if self.state.items.get(item.path) is item:
                 item.status = PENDING
@@ -603,10 +645,6 @@ class Runner:
             self._settle(receipt, item, receipt_data)
             report.failed.append(f"{manuscript.name}: {reason}")
             return charged_now
-
-        def note_outputs() -> None:
-            if receipt is not None:
-                self._write_receipt(receipt, receipt_data)
 
         def kept_file(kind: str) -> Path | None:
             p = outputs.get(kind)
@@ -648,7 +686,7 @@ class Runner:
                     log.error("Could not save %s: %s", out_path, e)
                 else:
                     outputs["word"] = str(out_path)
-                    note_outputs()
+                    self._write_receipt(receipt, receipt_data)
                 break
         # Plain-text copy for GPT/Vibe, kept in the bot's own folder so the reviews folder holds only Word files.
         md_path: Path | None = text_kept
@@ -671,19 +709,17 @@ class Runner:
                     md_path = None
                 else:
                     outputs["text"] = str(md_path)
-                    note_outputs()
+                    self._write_receipt(receipt, receipt_data)
                 break
         if word_error is not None:
             if md_path is not None:
                 why = (f"paid for, but the Word file could not be saved ({word_error}); "
                        f"the review text is kept in {md_path}")
                 item.review_path = str(md_path)
-                self.state.set(item, FAILED if receipt else (INCOMPLETE if note else DONE),
-                               f"{CUT_OFF_REASON}; {why}" if note else why)
+                self.state.set(item, FAILED, f"{CUT_OFF_REASON}; {why}" if note else why)
                 # Keep the receipt and text path to retry only the missing Word file.
             else:
-                where = f"; the review text is kept in {receipt}" if receipt is not None else ""
-                why = f"{NOT_SAVED} ({word_error}){where}"
+                why = f"{NOT_SAVED} ({word_error}); the review text is kept in {receipt}"
                 item.attempts = max(item.attempts, self.cfg.max_attempts)  # never paid for again unasked
                 self.state.set(item, FAILED, why)
                 # The receipt stays: it holds the only copy, and the next run delivers it.
@@ -751,7 +787,10 @@ class Runner:
                 path = batch.custom_ids.pop(custom_id, None)
                 item = self.state.items.get(path) if path else None
                 digest = batch.hashes.get(custom_id)
-                if path and digest and (item is None or item.sha256 != digest):
+                if path and not digest:
+                    # Old path-only submission: keep its text, never guess its book.
+                    digest = f"unverified-{batch.batch_id}-{custom_id}"
+                if path and (item is None or item.sha256 != digest):
                     # A newer submission now owns the queue slot. Account for this
                     # answer separately, without changing the newer item's status.
                     if result is None:
@@ -771,15 +810,14 @@ class Runner:
                         # must not log the cost twice or write a second copy.
                         self._recover(item, report)
                     else:
-                        report.spent_usd += self._finish(item, result, batch=True, report=report)
+                        hold = batch.holds.get(custom_id, batch.reserved_usd)
+                        report.spent_usd += self._finish(item, result, batch=True, report=report, hold=hold)
                 except BaseException:
                     batch.custom_ids[custom_id] = path
                     raise
-            # Anything the batch never answered goes back in line.
-            for cid, path in batch.custom_ids.items():
-                item = self.state.items.get(path)
-                if item is not None and item.status == BATCHED and item.sha256 == batch.hashes.get(cid):
-                    self.state.set(item, PENDING, "no batch result came back")
+            if batch.custom_ids:
+                still_open.append(batch)
+                report.failed.append(f"Batch {batch.batch_id}: missing results; keeping the reservation")
         self.state.batches = still_open
         self.state.save()
 
@@ -875,9 +913,12 @@ class Runner:
                 except anthropic.AuthenticationError:
                     report.stopped_because = "the API key was refused (check BACKGROUND_ANTHROPIC_API_KEY)"
                     break
-                except anthropic.APIError as e:
-                    log.warning("Token count failed, using an estimate: %s", e)
-                    tokens = rough_token_estimate(text)
+                except anthropic.APIError:
+                    report.stopped_because = "Cannot verify the input count; no review ordered for this book"
+                    break
+                if tokens <= 0:
+                    report.stopped_because = "Invalid input count; no review ordered for this book"
+                    break
             worst = worst_case_cost(cfg, tokens, batch=cfg.use_batch)
             ok, why = budget.fits(worst)
             if not ok:
@@ -930,7 +971,7 @@ class Runner:
                 report.stopped_because = "the API was busy or unreachable; the rest wait for the next run"
                 break
             # Swap the worst-case hold for the real cost.
-            spent = self._finish(item, result, batch=False, report=report)
+            spent = self._finish(item, result, batch=False, report=report, hold=worst)
             budget.charge(spent)
             report.spent_usd += spent
 
@@ -940,6 +981,7 @@ class Runner:
                 batch_id="", reserved_usd=sum(w for _, w in batch_items),
                 custom_ids={cid: item.path for (cid, _), (item, _) in zip(batch_requests, batch_items)},
                 hashes={cid: item.sha256 for (cid, _), (item, _) in zip(batch_requests, batch_items)},
+                holds={cid: cost for (cid, _), (_, cost) in zip(batch_requests, batch_items)},
                 submitted=time.strftime("%Y-%m-%d %H:%M:%S"), sent_at=time.time())
             self.state.batches.append(note)
             for item, _ in batch_items:

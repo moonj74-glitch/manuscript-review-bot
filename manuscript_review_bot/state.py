@@ -37,6 +37,7 @@ class OpenBatch:
     submitted: str = ""
     sent_at: float = 0.0
     hashes: dict[str, str] = field(default_factory=dict)  # custom_id -> submitted content
+    holds: dict[str, float] = field(default_factory=dict)
 
 
 class State:
@@ -52,11 +53,12 @@ class State:
         raw = json.loads(self.path.read_text(encoding="utf-8"))
         self.items = {k: Item(**v) for k, v in raw.get("items", {}).items()}
         self.batches = [OpenBatch(**b) for b in raw.get("batches", [])]
-        # Preserve the last known identity of pre-upgrade submissions before a rescan.
+        # Only the batch explicitly named by an old queue item can claim its hash.
         for batch in self.batches:
             for cid, path in batch.custom_ids.items():
-                if path in self.items:
-                    batch.hashes.setdefault(cid, self.items[path].sha256)
+                item = self.items.get(path)
+                if item and batch.batch_id and item.note == f"in batch {batch.batch_id}":
+                    batch.hashes.setdefault(cid, item.sha256)
         # A review that was running when the program stopped goes back in line.
         for item in self.items.values():
             if item.status == WORKING:
