@@ -57,6 +57,7 @@ class UsageEntry:
     cache_read_input_tokens: int
     cost_usd: float
     outcome: str
+    answer_id: str = ""
 
 
 class Ledger:
@@ -66,7 +67,7 @@ class Ledger:
         self.path = path
 
     def record(self, cfg: Config, manuscript: str, model: str, usage: dict,
-               mode: str, outcome: str, batch: bool = False) -> UsageEntry:
+               mode: str, outcome: str, batch: bool = False, answer_id: str = "") -> UsageEntry:
         now = datetime.now()
         entry = UsageEntry(
             when=now.isoformat(timespec="seconds"),
@@ -80,6 +81,7 @@ class Ledger:
             cache_read_input_tokens=int(usage.get("cache_read_input_tokens", 0)),
             cost_usd=round(cost_of(cfg, model, usage, batch=batch), 6),
             outcome=outcome,
+            answer_id=answer_id,
         )
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with open(self.path, "a", encoding="utf-8") as f:

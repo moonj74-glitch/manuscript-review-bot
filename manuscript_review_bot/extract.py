@@ -8,6 +8,7 @@ from pathlib import Path
 from xml.etree import ElementTree as ET
 
 import docx
+from docx.opc.constants import RELATIONSHIP_TYPE as RT
 from docx.table import Table
 from docx.text.paragraph import Paragraph
 
@@ -30,11 +31,34 @@ def as_it_reads(document) -> None:
     from docx.oxml.ns import qn
 
     body = document.element.body
-    # Word's second copy of a text box, for old versions. (python-docx does not know this prefix.)
-    fallback = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback"
-    for gone in list(body.iter(qn("w:del"), qn("w:moveFrom"), fallback)):
+    # A row deletion is a marker in the row properties, not a wrapper.
+    for row in list(body.iter(qn("w:tr"))):
+        if row.find(f"{W}trPr/{W}del") is not None:
+            row.getparent().remove(row)
+    for gone in list(body.iter(qn("w:del"), qn("w:moveFrom"))):
         if gone.getparent() is not None:
             gone.getparent().remove(gone)
+    # Keep the primary representation plus fallback boxes with no primary copy.
+    mc = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
+    for alt in reversed(list(body.iter(mc + "AlternateContent"))):
+        primary = alt.find(mc + "Choice")
+        fallback = alt.find(mc + "Fallback")
+        if primary is None:
+            primary, fallback = fallback, None
+        if primary is None:
+            continue
+        if fallback is not None:
+            def box_text(box):
+                return "".join(t.text or "" for t in box.iter(qn("w:t")))
+
+            seen = {box_text(box) for box in primary.iter(qn("w:txbxContent"))}
+            for box in list(fallback.iter(qn("w:txbxContent"))):
+                if box_text(box) not in seen:
+                    primary.append(box)
+        parent = alt.getparent()
+        for child in list(primary):
+            alt.addprevious(child)
+        parent.remove(alt)
     settings = {qn(f"w:{name}") for name in ("sdtPr", "sdtEndPr", "smartTagPr", "customXmlPr")}
     for holder in list(body.iter(*(qn(f"w:{name}") for name in ("ins", "moveTo", "sdt", "sdtContent", "smartTag",
                                                                 "customXml", "fldSimple")))):
@@ -87,6 +111,21 @@ def _notes(zf: zipfile.ZipFile, part: str, tag: str) -> list[str]:
     return notes
 
 
+def _table_lines(table: Table):
+    for row in table.rows:
+        cells = []
+        for cell in row.cells:
+            parts = []
+            for block in cell.iter_inner_content():
+                if isinstance(block, Table):
+                    parts.extend(_table_lines(block))
+                elif block.text.strip():
+                    parts.append(block.text.strip())
+            cells.append("\n".join(parts))
+        if any(cells):
+            yield " | ".join(cells)
+
+
 def extract_text(path: Path) -> str:
     document = docx.Document(str(path))
     as_it_reads(document)
@@ -99,14 +138,16 @@ def extract_text(path: Path) -> str:
             level = _heading_level(block)
             lines.append(("#" * level + " " + text) if level else text)
         elif isinstance(block, Table):
-            for row in block.rows:
-                cells = [c.text.strip() for c in row.cells]
-                if any(cells):
-                    lines.append(" | ".join(cells))
+            lines.extend(_table_lines(block))
 
     with zipfile.ZipFile(path) as zf:
-        footnotes = _notes(zf, "word/footnotes.xml", "footnote")
-        endnotes = _notes(zf, "word/endnotes.xml", "endnote")
+        def read_notes(reltype, tag):
+            parts = [rel.target_part.partname.lstrip("/") for rel in document.part.rels.values()
+                     if rel.reltype == reltype and not rel.is_external]
+            return [line for part in parts or [f"word/{tag}s.xml"] for line in _notes(zf, part, tag)]
+
+        footnotes = read_notes(RT.FOOTNOTES, "footnote")
+        endnotes = read_notes(RT.ENDNOTES, "endnote")
     if footnotes:
         lines += ["", "# Footnotes (from the Word footnote layer)"] + footnotes
     if endnotes:

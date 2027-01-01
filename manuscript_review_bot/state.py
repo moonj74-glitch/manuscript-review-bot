@@ -26,6 +26,7 @@ class Item:
     updated: str = ""
     # Paid answers by id: "counted" (in cost_usd) or "settled" (delivered too, but its receipt could not be removed).
     answers: dict[str, str] = field(default_factory=dict)
+    mtime_ns: int | None = None
 
 
 @dataclass
@@ -35,6 +36,7 @@ class OpenBatch:
     custom_ids: dict[str, str] = field(default_factory=dict)  # custom_id -> path
     submitted: str = ""
     sent_at: float = 0.0
+    hashes: dict[str, str] = field(default_factory=dict)  # custom_id -> submitted content
 
 
 class State:
@@ -50,6 +52,11 @@ class State:
         raw = json.loads(self.path.read_text(encoding="utf-8"))
         self.items = {k: Item(**v) for k, v in raw.get("items", {}).items()}
         self.batches = [OpenBatch(**b) for b in raw.get("batches", [])]
+        # Preserve the last known identity of pre-upgrade submissions before a rescan.
+        for batch in self.batches:
+            for cid, path in batch.custom_ids.items():
+                if path in self.items:
+                    batch.hashes.setdefault(cid, self.items[path].sha256)
         # A review that was running when the program stopped goes back in line.
         for item in self.items.values():
             if item.status == WORKING:
