@@ -285,6 +285,7 @@ class Runner:
                 report.skipped.append(f"{path} (same book as {owner})")
                 continue
             item = self.state.items.get(key)
+            changed = item is not None and item.sha256 != digest and item.status in (DONE, SKIPPED)
             if item is None or item.sha256 != digest:
                 item = Item(path=key, sha256=digest)
                 self.state.items[key] = item
@@ -307,8 +308,9 @@ class Runner:
                 done_file = existing_review(self.cfg, path)
                 if done_file is not None:
                     if item.status not in (SKIPPED, DONE):
-                        self.state.set(item, SKIPPED, f"review already exists: {done_file.name}")
-                        report.skipped.append(f"{path.name} (review already exists)")
+                        word = "changed since its review; give it a new version number, or ask for this one file with --file and --force" if changed else "review already exists"
+                        self.state.set(item, SKIPPED, f"{word}: {done_file.name}")
+                        report.skipped.append(f"{path.name} ({word})")
                     continue
                 if item.status == DONE or (item.status == SKIPPED and item.review_path):  # older queue files call it skipped
                     continue

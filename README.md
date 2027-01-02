@@ -10,7 +10,7 @@ It never takes over the screen, mouse, keyboard or browser. It only reads the wa
 
 1. Picks up any half-price batch results that finished since the last run (batch mode only).
 2. Looks through the watch folders for full manuscripts (`CODE Mv# - Title.docx`). In each folder it takes only the newest version of each book, skips chapter files, prompts, research and reviews, and waits for files changed in the last 30 minutes (still syncing).
-3. Skips any manuscript that already has a `REV Claude` file, so nothing is reviewed twice. Another copy of the same book in another folder (same name, same contents) is not reviewed again either; `--force` asks for a new review.
+3. Skips any manuscript that already has a `REV Claude` file, so nothing is reviewed twice. Another copy of the same book in another folder (same name, same contents) is not reviewed again either; `--force` asks for a new review. If you change a book and keep its name, the report says once that it has changed since its review.
 4. For each one left, asks the API to count its tokens, works out the most that review could cost, and starts it only if that still fits under both spending caps.
 5. Streams the review from `claude-opus-5-5` (adaptive thinking, effort `high`), writes the `.docx`, and logs the real cost.
 
