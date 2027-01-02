@@ -260,24 +260,16 @@ class Runner:
         versions, hashes = protected_versions(self.cfg)
         in_flight = {(path, batch.hashes.get(cid)) for batch in self.state.batches
                      for cid, path in batch.custom_ids.items()}
-        # Sync tools preserve timestamps. Independently saved books can have identical bytes.
+        # One name with the same contents is one book, whatever date a copy carries: paid for once. --force asks again.
         owners = {}
         for i in self.state.items.values():
             if i.status not in (DONE, INCOMPLETE, BATCHED) and not i.answers and not i.review_path:
                 continue
-            original = Path(i.path)
-            if i.mtime_ns is None:  # Records from before sync detection.
-                try:
-                    if sha256(original) == i.sha256:
-                        i.mtime_ns = original.stat().st_mtime_ns
-                except OSError:
-                    pass
-            owners[original.name.casefold(), i.sha256, i.mtime_ns] = i.path
+            owners[Path(i.path).name.casefold(), i.sha256] = i.path
         for path in candidates:
             key = str(path)
             try:
                 digest = sha256(path)
-                modified = path.stat().st_mtime_ns
             except OSError as e:  # locked, no permission, or only online: the others still get their review
                 report.failed.append(f"{path.name}: could not read the file ({e})")
                 continue
@@ -285,18 +277,17 @@ class Runner:
             if not override_protected and ((parsed.code.casefold(), parsed.version) in versions or digest in hashes):
                 report.skipped.append(f"{path.name} (protected existing version)")
                 continue
-            identity = (path.name.casefold(), digest, modified)
-            owner = owners.get(identity[:2] + (None,)) or owners.setdefault(identity, key)
-            if identity[:2] in self._moved and not Path(owner).exists():
+            identity = (path.name.casefold(), digest)
+            owner = owners.setdefault(identity, key)
+            if identity in self._moved and not Path(owner).exists():
                 owner = owners[identity] = key
             if not force and owner != key:
-                report.skipped.append(f"{path} (synced copy of {owner})")
+                report.skipped.append(f"{path} (same book as {owner})")
                 continue
             item = self.state.items.get(key)
             if item is None or item.sha256 != digest:
                 item = Item(path=key, sha256=digest)
                 self.state.items[key] = item
-            item.mtime_ns = modified
             if (key, digest) in in_flight or (key, None) in in_flight:
                 item.status = BATCHED
                 continue

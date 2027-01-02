@@ -76,8 +76,8 @@ def test_a_folder_reached_through_a_link_reviews_its_manuscript_once(cfg, home, 
 
 
 def test_separate_copies_and_versions_are_still_each_reviewed(cfg, home, books, monkeypatch):
-    files = [make_manuscript(books / "a", "TP Mv6 - X.docx"),   # two copies with one name
-             make_manuscript(books / "b", "TP Mv6 - X.docx"),
+    files = [make_manuscript(books / "a", "TP Mv6 - X.docx"),   # two books with one name
+             make_manuscript(books / "b", "TP Mv6 - X.docx", words=500),
              make_manuscript(books / "c", "TP Mv6 - Y.docx"),   # two versions
              make_manuscript(books / "c", "TP Mv7 - Y.docx")]
     monkeypatch.chdir(books.parent)

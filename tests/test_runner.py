@@ -293,7 +293,7 @@ def test_force_writes_round_two_without_replacing(cfg, home, books):
 
 def test_distinct_folders_never_share_a_markdown_review(cfg, home, books):
     make_manuscript(books / "one", "ZZ Mv1 - Fictional.docx")
-    make_manuscript(books / "two", "ZZ Mv1 - Fictional.docx")
+    make_manuscript(books / "two", "ZZ Mv1 - Fictional.docx", words=500)
     client = FakeClient([fake_message(text="First fictitious review"),
                          fake_message(text="Second fictitious review")])
     report = runner_with(cfg, home, client).run()

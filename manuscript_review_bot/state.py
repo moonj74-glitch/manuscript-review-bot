@@ -26,7 +26,7 @@ class Item:
     updated: str = ""
     # Paid answers by id: "counted" (in cost_usd) or "settled" (delivered too, but its receipt could not be removed).
     answers: dict[str, str] = field(default_factory=dict)
-    mtime_ns: int | None = None
+    mtime_ns: int | None = None  # not used any more; queue files of earlier versions have it
 
 
 @dataclass
