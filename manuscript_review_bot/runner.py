@@ -31,6 +31,7 @@ CUT_OFF_NOTE = ("Note: this review reached the output length limit and stops ear
                 "to get the full review.")
 
 NOT_SAVED = "paid for, but neither the Word file nor the text copy could be saved"
+MIDWAY = "changed while its review was being made; for a review of the new text, ask for this one file with --file and --force"
 
 
 class ReceiptError(Exception):
@@ -260,6 +261,7 @@ class Runner:
         versions, hashes = protected_versions(self.cfg)
         in_flight = {(path, batch.hashes.get(cid)) for batch in self.state.batches
                      for cid, path in batch.custom_ids.items()}
+        out = {path for path, _ in in_flight}
         # One name with the same contents is one book, whatever date a copy carries: paid for once. --force asks again.
         owners = {}
         for i in self.state.items.values():
@@ -286,6 +288,7 @@ class Runner:
                 continue
             item = self.state.items.get(key)
             changed = item is not None and item.sha256 != digest and item.status in (DONE, SKIPPED)
+            midway = (item is None or item.sha256 != digest) and (key in out or self._held(item))
             if item is None or item.sha256 != digest:
                 item = Item(path=key, sha256=digest)
                 self.state.items[key] = item
@@ -303,6 +306,11 @@ class Runner:
                 pending.append(item)
                 continue
             if not force:
+                if midway:
+                    self.state.set(item, SKIPPED, MIDWAY)
+                    report.skipped.append(f"{path.name} ({MIDWAY})")
+                if self._held(item):
+                    continue
                 if item.status == INCOMPLETE:
                     continue  # A missing or moved review is not permission to pay again.
                 done_file = existing_review(self.cfg, path)
@@ -320,6 +328,11 @@ class Runner:
             pending.append(item)
         self.state.save()
         return pending
+
+    @staticmethod
+    def _held(item: Item | None) -> bool:
+        """Edited after it was sent: one review was paid for, and only a person orders another."""
+        return item is not None and item.status == SKIPPED and item.note == MIDWAY
 
     # ------------------------------------------------------------- results
     # ------------------------------------------------------- paid receipts
@@ -650,6 +663,8 @@ class Runner:
             report.failed.append(f"{manuscript}: source changed or unavailable; answer kept in {receipt}")
             if self.state.items.get(item.path) is item:
                 item.status = PENDING
+                if manuscript.exists():
+                    item.status, item.note = SKIPPED, MIDWAY
             self.state.save()
             return charged_now
         outputs = receipt_data.setdefault("outputs", {})
@@ -800,7 +815,7 @@ class Runner:
             return False
         for cid, path in batch.custom_ids.items():
             item = self.state.items.get(path)
-            if item is not None and item.status == BATCHED and item.sha256 == batch.hashes.get(cid):
+            if self._held(item) or item is not None and item.status == BATCHED and item.sha256 == batch.hashes.get(cid):
                 item.status, item.note = PENDING, "the batch never reached the API"
         batch.custom_ids = {}
         return False
@@ -836,6 +851,8 @@ class Runner:
                     # A newer submission now owns the queue slot. Account for this
                     # answer separately, without changing the newer item's status.
                     if result is None:
+                        if self._held(item):  # nothing was paid, so the new text takes its turn
+                            self.state.set(item, PENDING)
                         continue
                     item = Item(path=path, sha256=digest)
                 if item is None or item.status in (DONE, INCOMPLETE):  # already delivered

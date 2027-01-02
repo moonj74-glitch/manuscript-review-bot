@@ -21,7 +21,7 @@ def test_old_batches_cannot_borrow_latest_hash(cfg, home, books):
     client = FakeClient([fake_message("ONLY THE SHORT BOOK"), fake_message("Long book")])
     for words in (400, 800):
         make_manuscript(books, "AA Mv1 - Cedar.docx", words=words)
-        Runner(cfg, home, lambda: client).run()
+        Runner(cfg, home, lambda: client).run(force=True)  # an edited book is sent again only when asked
     state = home / "state.json"
     old = json.loads(state.read_text(encoding="utf-8"))
     assert len(old["batches"]) == 2

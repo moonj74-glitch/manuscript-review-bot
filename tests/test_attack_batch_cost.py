@@ -7,7 +7,7 @@ def test_both_completed_batches_are_billed_to_ledger(cfg, home, books):
     client = FakeClient()
     for length in (400, 650):
         make_manuscript(books, "BB Mv1 - River.docx", words=length)
-        Runner(cfg, home, lambda: client).run()
+        Runner(cfg, home, lambda: client).run(force=True)  # an edited book is sent again only when asked
     assert len(client.batch_store) == 2
     for batch in client.batch_store.values():
         batch["ended"] = True
